@@ -496,14 +496,13 @@ var logoStops = [4][3]uint8{
 
 // renderHeader draws the RIPTIDE wordmark the same way flow draws FLOW:
 // pre-baked ANSI Shadow art + per-row 4-stop gradient + muted tagline.
-// The System theme uses the terminal default foreground for the logo.
 func renderHeader(theme apptheme.Theme, tagline string) string {
 	n := len(logoSrc)
 	lines := make([]string, n)
 	for i, line := range logoSrc {
 		var color lipgloss.Color
 		if theme.IsTransparent() {
-			color = lipgloss.Color("")
+			color = theme.AccentDL
 		} else {
 			rowT := 0.0
 			if n > 1 {
@@ -518,7 +517,7 @@ func renderHeader(theme apptheme.Theme, tagline string) string {
 
 	var tagColor lipgloss.Color
 	if theme.IsTransparent() {
-		tagColor = lipgloss.Color("")
+		tagColor = theme.AccentHL
 	} else {
 		tagColor = lipgloss.Color("#94a3b8")
 	}
@@ -555,11 +554,10 @@ func lerpU8(a, b uint8, t float64) uint8 {
 
 // renderCompactHeader draws a minimal header: just the tagline text without the
 // large pixel-art logo. Used when --compact mode is active or toggled with 't'.
-// The System theme uses the terminal default foreground.
 func renderCompactHeader(theme apptheme.Theme, tagline string) string {
 	var color lipgloss.Color
 	if theme.IsTransparent() {
-		color = lipgloss.Color("")
+		color = theme.AccentDL
 	} else {
 		color = lipgloss.Color("#56d364")
 	}
