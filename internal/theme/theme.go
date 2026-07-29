@@ -95,6 +95,7 @@ var DefaultTheme = Theme{
 // All is every built-in palette, default first.
 var All = []Theme{
 	DefaultTheme,
+	SystemTheme,
 	oceanTheme,
 	midnightTheme,
 	sunsetTheme,
@@ -150,16 +151,41 @@ func PaintScreen(t Theme, width, height int, content string) string {
 	if height <= 0 {
 		height = 24
 	}
+
+	if !t.IsTransparent() {
+		lines := strings.Split(content, "\n")
+		bg := lipgloss.NewStyle().Background(t.AppBg)
+		for i, line := range lines {
+			lines[i] = bg.Render(line)
+		}
+		content = strings.Join(lines, "\n")
+
+		return lipgloss.Place(
+			width, height,
+			lipgloss.Center, lipgloss.Center,
+			content,
+			lipgloss.WithWhitespaceBackground(t.AppBg),
+		)
+	}
 	return lipgloss.Place(
 		width, height,
 		lipgloss.Center, lipgloss.Center,
 		content,
-		lipgloss.WithWhitespaceBackground(t.AppBg),
 	)
 }
 
-// Hex returns the AppBg as a #rrggbb string for OSC sequences.
+// IsTransparent returns true when the theme uses a transparent canvas so
+// callers can skip background fills / OSC sequences.
+func (t Theme) IsTransparent() bool {
+	return t.AppBg == ""
+}
+
+// HexBG returns the AppBg as a #rrggbb string for OSC sequences.
+// Returns empty string for transparent themes (caller should skip OSC).
 func (t Theme) HexBG() string {
+	if t.IsTransparent() {
+		return ""
+	}
 	s := string(t.AppBg)
 	if s == "" {
 		return "#191a1b"
@@ -168,12 +194,54 @@ func (t Theme) HexBG() string {
 }
 
 // HexFG returns a concrete foreground for OSC sequences.
+// Returns empty string for transparent themes (caller should skip OSC).
 func (t Theme) HexFG() string {
+	if t.IsTransparent() {
+		return ""
+	}
 	if t.AccentDL != "" {
-		// Prefer a soft off-white derived from foreground dark branch.
 		return "#e8eaed"
 	}
 	return "#e8eaed"
+}
+
+// SystemTheme uses the terminal's native color palette with transparent
+// background. IsTransparent() identifies it by Name=="system". Accent colors
+// reference ANSI palette numbers (0-15) so they inherit whatever colors the
+// terminal emulator has configured. Background fills are left empty for
+// transparency so the terminal canvas shows through.
+var SystemTheme = Theme{
+	Name:    "system",
+	Display: "System",
+	Tagline: "Terminal native colors",
+
+	AppBg: lipgloss.Color(""),
+
+	Foreground: lipgloss.AdaptiveColor{},
+	Muted:      lipgloss.AdaptiveColor{Light: "8", Dark: "8"},
+	Border:     lipgloss.AdaptiveColor{Light: "7", Dark: "8"},
+	Download:   lipgloss.AdaptiveColor{Light: "6", Dark: "6"},
+	Upload:     lipgloss.AdaptiveColor{Light: "3", Dark: "3"},
+	Latency:    lipgloss.AdaptiveColor{Light: "5", Dark: "5"},
+	Highlight:  lipgloss.AdaptiveColor{Light: "2", Dark: "2"},
+
+	GraphDownBottom: lipgloss.Color("6"),
+	GraphDownTop:    lipgloss.Color("6"),
+	GraphUpBottom:   lipgloss.Color("3"),
+	GraphUpTop:      lipgloss.Color("3"),
+
+	MenuAccentFill: lipgloss.AdaptiveColor{},
+
+	MenuIdleFill:   lipgloss.Color(""),
+	MenuSelectDL:   lipgloss.Color(""),
+	MenuSelectUL:   lipgloss.Color(""),
+	MenuSelectExit: lipgloss.Color(""),
+	MenuSelectSet:  lipgloss.Color(""),
+
+	AccentDL:  lipgloss.Color("6"),
+	AccentUL:  lipgloss.Color("3"),
+	AccentLat: lipgloss.Color("5"),
+	AccentHL:  lipgloss.Color("2"),
 }
 
 // --- Built-in palettes ---------------------------------------------------

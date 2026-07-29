@@ -119,6 +119,17 @@ type cardState struct {
 	err error
 }
 
+// gridColor returns the color used for graph grid/peak lines.
+// For transparent themes (terminal native palette) it returns ANSI 8 (gray)
+// since hex-based dimming cannot target ANSI palette numbers. For all other
+// themes it returns a faint blend of bottom blended toward the canvas.
+func gridColor(theme apptheme.Theme, bottom lipgloss.Color) lipgloss.Color {
+	if theme.IsTransparent() {
+		return lipgloss.Color("8")
+	}
+	return dimColor(bottom, 0.28, theme.AppBg)
+}
+
 // newCardState builds the shared state for one run: spinner, channels, context,
 // and the two history graphs.
 func newCardState(theme apptheme.Theme, compact bool) *cardState {
@@ -142,8 +153,8 @@ func newCardState(theme apptheme.Theme, compact bool) *cardState {
 		events:   make(chan tea.Msg, 64),
 		spinner:  s,
 		phase:    engine.PhaseInit,
-		dlGraph:  newGraph(40, graphHeight, theme.GraphDownBottom, theme.GraphDownTop),
-		ulGraph:  newGraph(40, graphHeight, theme.GraphUpBottom, theme.GraphUpTop),
+		dlGraph:  newGraph(40, graphHeight, theme.GraphDownBottom, theme.GraphDownTop, theme.AppBg, gridColor(theme, theme.GraphDownBottom)),
+		ulGraph:  newGraph(40, graphHeight, theme.GraphUpBottom, theme.GraphUpTop, theme.AppBg, gridColor(theme, theme.GraphUpBottom)),
 	}
 }
 
@@ -485,22 +496,34 @@ var logoStops = [4][3]uint8{
 
 // renderHeader draws the RIPTIDE wordmark the same way flow draws FLOW:
 // pre-baked ANSI Shadow art + per-row 4-stop gradient + muted tagline.
-func renderHeader(tagline string) string {
+// The System theme uses the terminal default foreground for the logo.
+func renderHeader(theme apptheme.Theme, tagline string) string {
 	n := len(logoSrc)
 	lines := make([]string, n)
 	for i, line := range logoSrc {
-		rowT := 0.0
-		if n > 1 {
-			rowT = float64(i) / float64(n-1)
+		var color lipgloss.Color
+		if theme.IsTransparent() {
+			color = lipgloss.Color("")
+		} else {
+			rowT := 0.0
+			if n > 1 {
+				rowT = float64(i) / float64(n-1)
+			}
+			r, g, b := logoGradient(rowT)
+			color = lipgloss.Color(fmt.Sprintf("#%02x%02x%02x", r, g, b))
 		}
-		r, g, b := logoGradient(rowT)
-		color := lipgloss.Color(fmt.Sprintf("#%02x%02x%02x", r, g, b))
 		lines[i] = lipgloss.NewStyle().Foreground(color).Bold(true).Render(line)
 	}
 	logo := lipgloss.JoinVertical(lipgloss.Left, lines...)
 
+	var tagColor lipgloss.Color
+	if theme.IsTransparent() {
+		tagColor = lipgloss.Color("")
+	} else {
+		tagColor = lipgloss.Color("#94a3b8")
+	}
 	tag := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#94a3b8")).
+		Foreground(tagColor).
 		Render(tagline)
 
 	return lipgloss.JoinVertical(lipgloss.Center, logo, "", tag)
@@ -532,9 +555,16 @@ func lerpU8(a, b uint8, t float64) uint8 {
 
 // renderCompactHeader draws a minimal header: just the tagline text without the
 // large pixel-art logo. Used when --compact mode is active or toggled with 't'.
-func renderCompactHeader(tagline string) string {
+// The System theme uses the terminal default foreground.
+func renderCompactHeader(theme apptheme.Theme, tagline string) string {
+	var color lipgloss.Color
+	if theme.IsTransparent() {
+		color = lipgloss.Color("")
+	} else {
+		color = lipgloss.Color("#56d364")
+	}
 	tag := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#56d364")).
+		Foreground(color).
 		Bold(true).
 		Render(tagline)
 	return tag

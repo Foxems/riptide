@@ -54,8 +54,10 @@ func main() {
 	t := theme.Get(themeName)
 
 	lipgloss.SetHasDarkBackground(true)
-	fmt.Fprint(os.Stdout, "\x1b]11;"+t.HexBG()+"\a")
-	fmt.Fprint(os.Stdout, "\x1b]10;"+t.HexFG()+"\a")
+	if !t.IsTransparent() {
+		fmt.Fprint(os.Stdout, "\x1b]11;"+t.HexBG()+"\a")
+		fmt.Fprint(os.Stdout, "\x1b]10;"+t.HexFG()+"\a")
+	}
 	defer func() {
 		fmt.Fprint(os.Stdout, "\x1b]111\a\x1b]110\a")
 	}()

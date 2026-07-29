@@ -22,14 +22,18 @@ type graph struct {
 	data   []float64 // most-recent-last
 	bottom lipgloss.Color
 	top    lipgloss.Color
+	bg     lipgloss.Color // canvas background (for dimming)
+	grid   lipgloss.Color // muted color for grid/peak lines
 }
 
-func newGraph(width, height int, bottom, top lipgloss.Color) *graph {
+func newGraph(width, height int, bottom, top, bg, grid lipgloss.Color) *graph {
 	return &graph{
 		width:  width,
 		height: height,
 		bottom: bottom,
 		top:    top,
+		bg:     bg,
+		grid:   grid,
 	}
 }
 
@@ -132,8 +136,8 @@ func (g *graph) View() string {
 		peakRow = g.height - 1 - fromBottom
 	}
 
-	gridStyle := lipgloss.NewStyle().Foreground(dimColor(g.bottom, 0.28))
-	peakLineStyle := lipgloss.NewStyle().Foreground(dimColor(g.top, 0.40))
+	gridStyle := lipgloss.NewStyle().Foreground(g.grid)
+	peakLineStyle := lipgloss.NewStyle().Foreground(g.grid)
 
 	rows := make([]string, g.height)
 	for row := 0; row < g.height; row++ {
@@ -153,7 +157,7 @@ func (g *graph) View() string {
 			switch {
 			case lv >= rowBase+8:
 				// Solid body cell.
-				c := dimColor(rowColor, age)
+				c := dimColor(rowColor, age, g.bg)
 				if col == peakCol && row == peakRow {
 					c = peakSpark(g.top)
 				}
@@ -165,13 +169,13 @@ func (g *graph) View() string {
 				if partial > 8 {
 					partial = 8
 				}
-				c := dimColor(rowColor, age)
+				c := dimColor(rowColor, age, g.bg)
 				if col == peakCol {
 					c = peakSpark(g.top)
 				} else {
 					// Tips are a touch brighter than the body at this row.
 					c = lerpColor(c, g.top, 0.35)
-					c = dimColor(c, age)
+					c = dimColor(c, age, g.bg)
 				}
 				b.WriteString(lipgloss.NewStyle().Foreground(c).Render(string(barRamp[partial])))
 
@@ -194,7 +198,7 @@ func (g *graph) View() string {
 
 // renderEmpty draws a stable blank chart with a faint grid so layout never jumps.
 func (g *graph) renderEmpty() string {
-	gridStyle := lipgloss.NewStyle().Foreground(dimColor(g.bottom, 0.22))
+	gridStyle := lipgloss.NewStyle().Foreground(g.grid)
 	gridRow := make([]bool, g.height)
 	for _, frac := range []float64{0.25, 0.5, 0.75} {
 		fromBottom := int(math.Round(frac * float64(g.height-1)))
@@ -233,21 +237,28 @@ func (g *graph) ageFactor(col int) float64 {
 }
 
 // peakSpark returns a hot highlight color for the current peak tip.
+// When top is empty (terminal default), returns empty (terminal default).
 func peakSpark(top lipgloss.Color) lipgloss.Color {
+	if top == "" {
+		return ""
+	}
 	return lerpColor(top, lipgloss.Color("#f0f6fc"), 0.55)
 }
 
-// dimColor blends c toward near-black by keeping `amount` of the original
-// (amount 1 = full color, 0 = almost black).
-func dimColor(c lipgloss.Color, amount float64) lipgloss.Color {
-	if amount >= 0.999 {
+// dimColor blends c toward the canvas background bg by keeping `amount` of the
+// original (amount 1 = full color, 0 = matches bg). When bg is empty
+// (transparent theme) the color is returned unchanged.
+func dimColor(c lipgloss.Color, amount float64, bg lipgloss.Color) lipgloss.Color {
+	if amount >= 0.999 || c == "" {
 		return c
 	}
 	if amount < 0 {
 		amount = 0
 	}
-	// Blend toward the app canvas so empty graph cells match the UI chrome.
-	return lerpColor(lipgloss.Color("#191a1b"), c, amount)
+	if bg == "" {
+		return c
+	}
+	return lerpColor(bg, c, amount)
 }
 
 // easeOutQuad pushes more of the gradient toward the bright tip.
@@ -261,13 +272,24 @@ func easeOutQuad(t float64) float64 {
 	return 1 - (1-t)*(1-t)
 }
 
-// lerpColor blends from a to b by t in [0,1] in RGB space.
+// lerpColor blends from a to b by t in [0,1] in Lab space. When either color
+// is empty (terminal default), the non-empty one is returned (or empty if
+// both are empty).
 func lerpColor(a, b lipgloss.Color, t float64) lipgloss.Color {
 	if t < 0 {
 		t = 0
 	}
 	if t > 1 {
 		t = 1
+	}
+	if a == "" && b == "" {
+		return ""
+	}
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
 	}
 	ca, errA := colorful.Hex(string(a))
 	cb, errB := colorful.Hex(string(b))

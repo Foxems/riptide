@@ -488,9 +488,9 @@ func (m *menuModel) View() string {
 
 	var header string
 	if m.compact {
-		header = renderCompactHeader("Choose how you'd like to measure your connection")
+		header = renderCompactHeader(m.theme, "Choose how you'd like to measure your connection")
 	} else {
-		header = renderHeader("Choose how you'd like to measure your connection")
+		header = renderHeader(m.theme, "Choose how you'd like to measure your connection")
 	}
 
 	rule := lipgloss.NewStyle().Foreground(m.theme.Border).Render(strings.Repeat("─", 36))

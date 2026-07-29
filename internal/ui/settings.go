@@ -601,7 +601,7 @@ func (m *settingsModel) View() string {
 	}
 
 	// Always compact title — full logo makes the page too tall.
-	header := renderCompactHeader("Settings  ·  Tune riptide to your taste")
+	header := renderCompactHeader(m.theme, "Settings  ·  Tune riptide to your taste")
 
 	search := m.viewSearch(cardW)
 

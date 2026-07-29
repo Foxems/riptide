@@ -428,9 +428,9 @@ func (m *model) View() string {
 
 	var header string
 	if m.compact {
-		header = renderCompactHeader("Wonder how speedy your internet is?")
+		header = renderCompactHeader(m.theme, "Wonder how speedy your internet is?")
 	} else {
-		header = renderHeader("Wonder how speedy your internet is?")
+		header = renderHeader(m.theme, "Wonder how speedy your internet is?")
 	}
 
 	var main string

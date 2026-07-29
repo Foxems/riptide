@@ -269,9 +269,9 @@ func (m *monitorModel) View() string {
 
 	var header string
 	if m.compact {
-		header = renderCompactHeader("Watching your connection in real time")
+		header = renderCompactHeader(m.theme, "Watching your connection in real time")
 	} else {
-		header = renderHeader("Watching your connection in real time")
+		header = renderHeader(m.theme, "Watching your connection in real time")
 	}
 
 	stack := lipgloss.JoinVertical(lipgloss.Center, header, "", card)

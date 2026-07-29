@@ -106,7 +106,13 @@ func (a *App) enter(s screenID) tea.Cmd {
 func (a *App) applyTheme(name string) {
 	t := apptheme.Get(name)
 	a.theme = t
-	fmt.Fprint(os.Stdout, "\x1b]11;"+t.HexBG()+"\a")
+	if t.IsTransparent() {
+		fmt.Fprint(os.Stdout, "\x1b]111\a\x1b]110\a")
+	} else {
+		fmt.Fprint(os.Stdout, "\x1b]11;"+t.HexBG()+"\a")
+		fmt.Fprint(os.Stdout, "\x1b]10;"+t.HexFG()+"\a")
+	}
+
 	if a.menu != nil {
 		a.menu.applyTheme(t)
 	}
@@ -117,18 +123,26 @@ func (a *App) applyTheme(name string) {
 		a.test.theme = t
 		if a.test.dlGraph != nil {
 			a.test.dlGraph.bottom, a.test.dlGraph.top = t.GraphDownBottom, t.GraphDownTop
+			a.test.dlGraph.bg = t.AppBg
+			a.test.dlGraph.grid = gridColor(t, t.GraphDownBottom)
 		}
 		if a.test.ulGraph != nil {
 			a.test.ulGraph.bottom, a.test.ulGraph.top = t.GraphUpBottom, t.GraphUpTop
+			a.test.ulGraph.bg = t.AppBg
+			a.test.ulGraph.grid = gridColor(t, t.GraphUpBottom)
 		}
 	}
 	if a.monitor != nil {
 		a.monitor.theme = t
 		if a.monitor.dlGraph != nil {
 			a.monitor.dlGraph.bottom, a.monitor.dlGraph.top = t.GraphDownBottom, t.GraphDownTop
+			a.monitor.dlGraph.bg = t.AppBg
+			a.monitor.dlGraph.grid = gridColor(t, t.GraphDownBottom)
 		}
 		if a.monitor.ulGraph != nil {
 			a.monitor.ulGraph.bottom, a.monitor.ulGraph.top = t.GraphUpBottom, t.GraphUpTop
+			a.monitor.ulGraph.bg = t.AppBg
+			a.monitor.ulGraph.grid = gridColor(t, t.GraphUpBottom)
 		}
 	}
 }
