@@ -1,23 +1,30 @@
+//go:build windows
+
 package engine
 
 import (
+	"context"
 	"syscall"
 	"unsafe"
 )
 
 var (
 	modIphlpapi = syscall.NewLazyDLL("iphlpapi.dll")
-	procGetTcp   = modIphlpapi.NewProc("GetExtendedTcpTable")
-	procGetUdp   = modIphlpapi.NewProc("GetExtendedUdpTable")
+	procGetTcp  = modIphlpapi.NewProc("GetExtendedTcpTable")
+	procGetUdp  = modIphlpapi.NewProc("GetExtendedUdpTable")
 
-	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
+	modKernel32                    = syscall.NewLazyDLL("kernel32.dll")
 	procQueryFullProcessImageNameW = modKernel32.NewProc("QueryFullProcessImageNameW")
 )
 
 const (
-	afInet6        = 23
+	afInet              = 2
+	afInet6             = 23
 	tcpTableOwnerPidAll = 5
 	udpTableOwnerPid    = 1
+
+	errInsufficientBuffer = 122
+	procQueryLimitedInfo  = 0x1000
 )
 
 type mibTCPRowOwnerPID struct {
@@ -29,9 +36,15 @@ type mibTCPRowOwnerPID struct {
 	dwOwningPid  uint32
 }
 
-type mibTCPTableOwnerPID struct {
-	dwNumEntries uint32
-	table        [1]mibTCPRowOwnerPID
+type mibTCP6RowOwnerPID struct {
+	ucLocalAddr     [16]byte
+	dwLocalScopeId  uint32
+	dwLocalPort     uint32
+	ucRemoteAddr    [16]byte
+	dwRemoteScopeId uint32
+	dwRemotePort    uint32
+	dwState         uint32
+	dwOwningPid     uint32
 }
 
 type mibUDPRowOwnerPID struct {
@@ -40,106 +53,95 @@ type mibUDPRowOwnerPID struct {
 	dwOwningPid uint32
 }
 
-type mibUDPTableOwnerPID struct {
-	dwNumEntries uint32
-	table        [1]mibUDPRowOwnerPID
+type mibUDP6RowOwnerPID struct {
+	ucLocalAddr    [16]byte
+	dwLocalScopeId uint32
+	dwLocalPort    uint32
+	dwOwningPid    uint32
 }
 
-func collectActiveProcs(out map[string]int) {
-	collectTcpTable(out, afInet6)
-	collectTcpTable(out, 2) // AF_INET
-	collectUdpTable(out, afInet6)
-	collectUdpTable(out, 2)
+func collectActiveProcs(_ context.Context, out map[string]int) {
+	pidCache := map[uint32]string{}
+
+	collectTable(procGetTcp, afInet, tcpTableOwnerPidAll, unsafe.Sizeof(mibTCPRowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
+		return (*mibTCPRowOwnerPID)(ptr).dwOwningPid
+	}, out, pidCache)
+
+	collectTable(procGetTcp, afInet6, tcpTableOwnerPidAll, unsafe.Sizeof(mibTCP6RowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
+		return (*mibTCP6RowOwnerPID)(ptr).dwOwningPid
+	}, out, pidCache)
+
+	collectTable(procGetUdp, afInet, udpTableOwnerPid, unsafe.Sizeof(mibUDPRowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
+		return (*mibUDPRowOwnerPID)(ptr).dwOwningPid
+	}, out, pidCache)
+
+	collectTable(procGetUdp, afInet6, udpTableOwnerPid, unsafe.Sizeof(mibUDP6RowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
+		return (*mibUDP6RowOwnerPID)(ptr).dwOwningPid
+	}, out, pidCache)
 }
 
-func collectTcpTable(out map[string]int, af uint32) {
-	size := uint32(8 * 1024)
-	buf := make([]byte, size)
-	r, _, _ := procGetTcp.Call(
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(unsafe.Pointer(&size)),
-		1,
-		uintptr(af),
-		uintptr(tcpTableOwnerPidAll),
-		0,
-	)
-	if r != 0 {
-		if r == 122 /*ERROR_INSUFFICIENT_BUFFER*/ {
-			buf = make([]byte, size)
-			r, _, _ = procGetTcp.Call(
-				uintptr(unsafe.Pointer(&buf[0])),
-				uintptr(unsafe.Pointer(&size)),
-				1,
-				uintptr(af),
-				uintptr(tcpTableOwnerPidAll),
-				0,
-			)
+func collectTable(
+	proc *syscall.LazyProc,
+	af uint32,
+	tableClass uint32,
+	rowSize uintptr,
+	pidOf func(unsafe.Pointer) uint32,
+	out map[string]int,
+	cache map[uint32]string,
+) {
+	size := uint32(16 * 1024)
+	var buf []byte
+	for range 3 {
+		buf = make([]byte, size)
+		r, _, _ := proc.Call(
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&size)),
+			0, // unsorted
+			uintptr(af),
+			uintptr(tableClass),
+			0,
+		)
+		if r == 0 {
+			break
 		}
-		if r != 0 {
+		if r != errInsufficientBuffer {
 			return
 		}
 	}
-	hdr := (*mibTCPTableOwnerPID)(unsafe.Pointer(&buf[0]))
-	n := int(hdr.dwNumEntries)
-	rows := unsafe.Slice(&hdr.table[0], n)
-	for i := 0; i < n; i++ {
-		addPid(out, rows[i].dwOwningPid)
-	}
-}
-
-func collectUdpTable(out map[string]int, af uint32) {
-	size := uint32(8 * 1024)
-	buf := make([]byte, size)
-	r, _, _ := procGetUdp.Call(
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(unsafe.Pointer(&size)),
-		1,
-		uintptr(af),
-		uintptr(udpTableOwnerPid),
-		0,
-	)
-	if r != 0 {
-		if r == 122 {
-			buf = make([]byte, size)
-			r, _, _ = procGetUdp.Call(
-				uintptr(unsafe.Pointer(&buf[0])),
-				uintptr(unsafe.Pointer(&size)),
-				1,
-				uintptr(af),
-				uintptr(udpTableOwnerPid),
-				0,
-			)
-		}
-		if r != 0 {
-			return
-		}
-	}
-	hdr := (*mibUDPTableOwnerPID)(unsafe.Pointer(&buf[0]))
-	n := int(hdr.dwNumEntries)
-	rows := unsafe.Slice(&hdr.table[0], n)
-	for i := 0; i < n; i++ {
-		addPid(out, rows[i].dwOwningPid)
-	}
-}
-
-func addPid(out map[string]int, pid uint32) {
-	if pid == 0 || pid == 4 { // System Idle / System
+	if len(buf) < 4 {
 		return
 	}
-	name := processName(pid)
-	if name == "" {
+
+	numEntries := int(*(*uint32)(unsafe.Pointer(&buf[0])))
+	const headerSize = unsafe.Sizeof(uint32(0))
+	if numEntries <= 0 || uintptr(len(buf)) < headerSize+uintptr(numEntries)*rowSize {
 		return
 	}
-	out[name]++
+
+	base := unsafe.Add(unsafe.Pointer(&buf[0]), headerSize)
+	for i := range numEntries {
+		pid := pidOf(unsafe.Add(base, uintptr(i)*rowSize))
+		if pid == 0 || pid == 4 {
+			continue
+		}
+		name, ok := cache[pid]
+		if !ok {
+			name = processName(pid)
+			cache[pid] = name
+		}
+		if name != "" {
+			out[name]++
+		}
+	}
 }
 
 func processName(pid uint32) string {
-	const procQueryInfo = 0x0400
-	h, err := syscall.OpenProcess(procQueryInfo, false, pid)
+	h, err := syscall.OpenProcess(procQueryLimitedInfo, false, pid)
 	if err != nil {
 		return ""
 	}
 	defer syscall.CloseHandle(h)
+
 	buf := make([]uint16, 260)
 	length := uint32(len(buf))
 	r, _, _ := procQueryFullProcessImageNameW.Call(
@@ -148,11 +150,10 @@ func processName(pid uint32) string {
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(unsafe.Pointer(&length)),
 	)
-	if r == 0 {
+	if r == 0 || length == 0 {
 		return ""
 	}
 	path := syscall.UTF16ToString(buf[:length])
-	// base name after last backslash
 	for i := len(path) - 1; i >= 0; i-- {
 		if path[i] == '\\' {
 			return path[i+1:]

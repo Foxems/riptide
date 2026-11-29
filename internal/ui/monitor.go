@@ -132,8 +132,8 @@ func (m *monitorModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 	case phaseMsg:
 		m.phase = msg.phase
 		if msg.phase == engine.PhaseConnected {
-			if m.progress.ServerName != "" {
-				m.serverName = m.progress.ServerName
+			if name := m.progress.GetServerName(); name != "" {
+				m.serverName = name
 			}
 			m.phase = engine.PhaseUpload
 		}

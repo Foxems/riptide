@@ -1,35 +1,41 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/rand"
+	"math/rand/v2"
+	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// --- Configuration -------------------------------------------------------
-
 const (
-	// fast.com config endpoint. The token is the public app token shipped in
-	// fast.com's web bundle; it is required by the API and is not secret.
-	configURL = "https://api.fast.com/netflix/speedtest/v2?https=true&token=YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm&urlCount=%d"
+	// Public Fast.com client token bundled in fast.com's web app.
+	defaultConfigURL = "https://api.fast.com/netflix/speedtest/v2?https=true&token=YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm&urlCount=%d"
 
-	// DefaultConnections is the number of parallel streams used to saturate the link.
 	DefaultConnections = 5
-	// DefaultDuration is how long each transfer phase (download / upload) runs.
-	DefaultDuration = 10 * time.Second
-	// Size of a single upload POST body. We reuse the same random buffer
-	// repeatedly, mirroring fast.com's POST-to-target approach.
-	uploadChunkSize = 256 * 1024
+	DefaultDuration    = 10 * time.Second
+
+	uploadChunkSize   = 256 * 1024
+	sampleInterval    = 100 * time.Millisecond
+	connectedPause    = 650 * time.Millisecond
+	latencyProbeCount = 4
 )
 
-// --- Data structures -----------------------------------------------------
+// Config controls a speed test run. Zero values use package defaults.
+type Config struct {
+	Connections int
+	Duration    time.Duration
+	ConfigURL   string // overrides discovery endpoint (used in tests)
+	SkipPause   bool   // skip brief connected beat (used in tests)
+}
 
 type target struct {
 	URL  string `json:"url"`
@@ -37,38 +43,18 @@ type target struct {
 }
 
 type configResponse struct {
-	Client  clientInfo `json:"client"`
-	Targets []target   `json:"targets"`
+	Client struct {
+		IP       string `json:"ip"`
+		ASN      string `json:"asn"`
+		Location struct {
+			City    string `json:"city"`
+			Country string `json:"country"`
+		} `json:"location"`
+	} `json:"client"`
+	Targets []target `json:"targets"`
 }
 
-type clientInfo struct {
-	IP       string `json:"ip"`
-	ASN      string `json:"asn"`
-	Location struct {
-		City    string `json:"city"`
-		Country string `json:"country"`
-	} `json:"location"`
-}
-
-// Sample is one instantaneous speed measurement broadcast to the UI each tick.
-type Sample struct {
-	Phase Phase   // which phase produced this sample
-	Bytes uint64  // bytes transferred so far in the current phase
-	Rate  float64 // instantaneous rate in bytes/sec
-	At    time.Time
-}
-
-// Progress is the live channel payload the UI consumes.
-type Progress struct {
-	URLs       []string   // discovered target URLs (set once)
-	ServerName string     // human-readable server/region label (set once)
-	Phases     chan Phase // phase transitions
-	Samples    chan Sample
-	Result     chan Result
-	Err        error
-}
-
-// Phase enumerates the test lifecycle.
+// Phase marks a stage in the speed test or monitor lifecycle.
 type Phase int
 
 const (
@@ -100,42 +86,119 @@ func (p Phase) String() string {
 	}
 }
 
-// Result is the final measurement summary.
+// Sample is one instantaneous throughput reading emitted to the UI.
+type Sample struct {
+	Phase Phase
+	Bytes uint64  // cumulative bytes for the current phase or monitor session
+	Rate  float64 // instantaneous bytes/sec
+	At    time.Time
+}
+
+// Result is the final measurement summary emitted when a speed test ends.
 type Result struct {
 	DownloadMbps float64
 	UploadMbps   float64
 	PingMs       float64
 	DownloadPeak float64
 	UploadPeak   float64
-	Client       string // human-readable location/ISP if known
+	Server       string
+	Err          error
 }
 
-// --- Target discovery ----------------------------------------------------
+// Progress carries live engine events to the UI without shared unsynchronized state.
+type Progress struct {
+	Phases  chan Phase
+	Samples chan Sample
+	Result  chan Result
 
-func fetchTargets(connections int) ([]string, []string, string, error) {
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(fmt.Sprintf(configURL, connections))
+	mu         sync.RWMutex
+	serverName string
+	err        error
+}
+
+// NewProgress allocates a buffered Progress suitable for Run or RunMonitor.
+func NewProgress() *Progress {
+	return &Progress{
+		Phases:  make(chan Phase, 16),
+		Samples: make(chan Sample, 256),
+		Result:  make(chan Result, 1),
+	}
+}
+
+func (p *Progress) SetServerName(name string) {
+	p.mu.Lock()
+	p.serverName = name
+	p.mu.Unlock()
+}
+
+func (p *Progress) GetServerName() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.serverName
+}
+
+func (p *Progress) SetErr(err error) {
+	p.mu.Lock()
+	p.err = err
+	p.mu.Unlock()
+}
+
+func (p *Progress) GetErr() error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.err
+}
+
+func newTransferClient(connections int) *http.Client {
+	pool := max(connections*2, 16)
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   8 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:        pool,
+		MaxIdleConnsPerHost: pool,
+		MaxConnsPerHost:     pool,
+		IdleConnTimeout:     30 * time.Second,
+		TLSHandshakeTimeout: 8 * time.Second,
+		DisableCompression:  true,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   20 * time.Second,
+	}
+}
+
+func fetchTargets(ctx context.Context, client *http.Client, endpoint string) ([]string, []string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("build server request: %w", err)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("could not reach speed-test servers: %w", err)
 	}
 	defer resp.Body.Close()
+
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, "", fmt.Errorf("speed-test server returned status %d", resp.StatusCode)
 	}
+
 	var cr configResponse
 	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
 		return nil, nil, "", fmt.Errorf("could not parse server list: %w", err)
 	}
 	if len(cr.Targets) == 0 {
-		return nil, nil, "", fmt.Errorf("no speed-test servers were found")
+		return nil, nil, "", fmt.Errorf("no speed-test servers available")
 	}
+
 	urls := make([]string, len(cr.Targets))
 	names := make([]string, len(cr.Targets))
 	for i, t := range cr.Targets {
 		urls[i] = t.URL
 		names[i] = t.Name
 	}
-	// Build a friendly region label from the client location.
+
 	loc := cr.Client.Location
 	region := strings.TrimSpace(loc.City)
 	if loc.Country != "" {
@@ -147,180 +210,137 @@ func fetchTargets(connections int) ([]string, []string, string, error) {
 	return urls, names, region, nil
 }
 
-// --- Transfer engine -----------------------------------------------------
-
-// counter is an atomic byte counter shared across parallel connections.
-type counter struct {
-	n uint64
+type byteCounter struct {
+	n atomic.Uint64
 }
 
-func (c *counter) add(b int)     { atomic.AddUint64(&c.n, uint64(b)) }
-func (c *counter) value() uint64 { return atomic.LoadUint64(&c.n) }
-
-// runPhase opens `conn` parallel connections to the given URLs and streams
-// data for `duration`, counting bytes into `c`. It returns when the duration
-// elapses or the context is cancelled. After a short settle delay it stops
-// opening new connections so in-flight transfers finish cleanly.
-func runPhase(ctx context.Context, urls []string, duration time.Duration, c *counter, doPost bool) {
-	if len(urls) == 0 {
-		return
+func (c *byteCounter) add(n int) {
+	if n > 0 {
+		c.n.Add(uint64(n))
 	}
-	ctx, cancel := context.WithTimeout(ctx, duration)
+}
+
+func (c *byteCounter) load() uint64 {
+	return c.n.Load()
+}
+
+type countingReader struct {
+	r io.Reader
+	c *byteCounter
+}
+
+func (cr *countingReader) Read(p []byte) (int, error) {
+	n, err := cr.r.Read(p)
+	if n > 0 {
+		cr.c.add(n)
+	}
+	return n, err
+}
+
+func makeUploadPayload(size int) []byte {
+	buf := make([]byte, size)
+	// Fast non-crypto PRNG is enough to defeat transparent compression.
+	rng := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15))
+	for i := 0; i < len(buf); i += 8 {
+		v := rng.Uint64()
+		for j := 0; j < 8 && i+j < len(buf); j++ {
+			buf[i+j] = byte(v >> (j * 8))
+		}
+	}
+	return buf
+}
+
+func runWorkers(ctx context.Context, client *http.Client, urls []string, connections int, duration time.Duration, c *byteCounter, payload []byte) time.Duration {
+	if len(urls) == 0 {
+		return 0
+	}
+	start := time.Now()
+	phaseCtx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
 
 	var wg sync.WaitGroup
-	// Distribute connections round-robin across the discovered URLs.
-	for i := 0; i < DefaultConnections; i++ {
-		url := urls[i%len(urls)]
+	for i := range connections {
+		targetURL := urls[i%len(urls)]
 		wg.Add(1)
-		go func(url string) {
+		go func(u string) {
 			defer wg.Done()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-				if doPost {
-					postOnce(ctx, url, c)
+			buf := make([]byte, 32*1024)
+			for phaseCtx.Err() == nil {
+				if payload != nil {
+					postOnce(phaseCtx, client, u, payload, c)
 				} else {
-					getOnce(ctx, url, c)
+					getOnce(phaseCtx, client, u, buf, c)
 				}
 			}
-		}(url)
+		}(targetURL)
 	}
 	wg.Wait()
+	return time.Since(start)
 }
 
-// httpClient is used for transfers. It inherits ctx cancellation (via
-// NewRequestWithContext) and has a request timeout so a stalled connection
-// cannot hang wg.Wait() past the phase duration.
-var httpClient = &http.Client{Timeout: 15 * time.Second}
-
-func getOnce(ctx context.Context, url string, c *counter) {
+func getOnce(ctx context.Context, client *http.Client, url string, buf []byte, c *byteCounter) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return
 	}
-	// Wait for the connection to either succeed or be cancelled.
-	type respErr struct {
-		resp *http.Response
-		err  error
-	}
-	ch := make(chan respErr, 1)
-	go func() {
-		resp, e := httpClient.Do(req)
-		ch <- respErr{resp, e}
-	}()
-	select {
-	case <-ctx.Done():
-		return
-	case re := <-ch:
-		if re.err != nil || re.resp == nil {
-			return
-		}
-		resp := re.resp
-		defer resp.Body.Close()
-		buf := make([]byte, 32*1024)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-			n, err := resp.Body.Read(buf)
-			if n > 0 {
-				c.add(n)
-			}
-			if err != nil {
-				return
-			}
-		}
-	}
-}
-
-func postOnce(ctx context.Context, url string, c *counter) {
-	body := make([]byte, uploadChunkSize)
-	rand.Read(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, io.NopCloser(newBytesReader(body)))
+	resp, err := client.Do(req)
 	if err != nil {
 		return
 	}
-	req.ContentLength = int64(len(body))
-	req.Header.Set("Content-Type", "application/octet-stream")
-	ch := make(chan error, 1)
-	go func() {
-		resp, e := httpClient.Do(req)
-		if e != nil {
-			ch <- e
+	defer resp.Body.Close()
+
+	for ctx.Err() == nil {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			c.add(n)
+		}
+		if err != nil {
 			return
 		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		ch <- nil
-	}()
-	select {
-	case <-ctx.Done():
+	}
+}
+
+func postOnce(ctx context.Context, client *http.Client, url string, payload []byte, c *byteCounter) {
+	cr := &countingReader{r: bytes.NewReader(payload), c: c}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, io.NopCloser(cr))
+	if err != nil {
 		return
-	case e := <-ch:
-		if e != nil {
-			return
-		}
 	}
-	c.add(len(body))
-}
+	req.ContentLength = int64(len(payload))
+	req.Header.Set("Content-Type", "application/octet-stream")
 
-// bytesReader is a small helper so we can reuse a single buffer as the POST
-// body while still counting each send.
-type bytesReader struct {
-	b   []byte
-	pos int
-}
-
-func newBytesReader(b []byte) *bytesReader { return &bytesReader{b: b} }
-
-func (r *bytesReader) Read(p []byte) (int, error) {
-	if r.pos >= len(r.b) {
-		return 0, io.EOF
+	resp, err := client.Do(req)
+	if err != nil {
+		return
 	}
-	n := copy(p, r.b[r.pos:])
-	r.pos += n
-	return n, nil
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
 }
 
-// --- Latency probe -------------------------------------------------------
-
-// measureLatency probes RTT to a target. It must NOT download the speed-test
-// payload (those URLs stream huge bodies) — we only wait for response headers,
-// then close. Several samples are taken and the median is returned.
-func measureLatency(ctx context.Context, url string) (float64, error) {
+// measureLatency probes HTTP header RTT without draining the response body.
+func measureLatency(ctx context.Context, client *http.Client, url string) (float64, error) {
 	if url == "" {
 		return 0, fmt.Errorf("no target for latency probe")
 	}
-
-	// Short per-probe timeout so a hung target cannot stall the whole test.
-	client := &http.Client{Timeout: 4 * time.Second}
 
 	probe := func() (float64, error) {
 		pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 
-		// Prefer HEAD (no body). Some CDNs reject it — fall back to a ranged GET.
 		req, err := http.NewRequestWithContext(pctx, http.MethodHead, url, nil)
 		if err != nil {
 			return 0, err
 		}
 		start := time.Now()
 		resp, err := client.Do(req)
-		if err != nil || (resp != nil && (resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented)) {
-			if resp != nil && resp.Body != nil {
+		if err != nil || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+			if resp != nil {
 				resp.Body.Close()
 			}
 			req, err = http.NewRequestWithContext(pctx, http.MethodGet, url, nil)
 			if err != nil {
 				return 0, err
 			}
-			// Ask for a single byte so the server can stop early when supported.
 			req.Header.Set("Range", "bytes=0-0")
 			start = time.Now()
 			resp, err = client.Do(req)
@@ -328,128 +348,215 @@ func measureLatency(ctx context.Context, url string) (float64, error) {
 				return 0, err
 			}
 		}
-		// Headers arrived = useful RTT signal. Never drain the body (that is
-		// what made "measuring latency" look like another full download).
-		ms := float64(time.Since(start).Microseconds()) / 1000.0
-		if resp != nil && resp.Body != nil {
-			resp.Body.Close()
-		}
+		ms := float64(time.Since(start).Nanoseconds()) / 1e6
+		resp.Body.Close()
 		return ms, nil
 	}
 
-	// Warm-up (discarded) + a few samples; median resists one slow outlier.
+	// Discard one warm-up probe so TLS handshake doesn't skew the median.
 	if _, err := probe(); err != nil && ctx.Err() != nil {
 		return 0, err
 	}
-	samples := make([]float64, 0, 3)
-	for i := 0; i < 3; i++ {
+
+	samples := make([]float64, 0, latencyProbeCount)
+	for range latencyProbeCount {
 		if ctx.Err() != nil {
 			break
 		}
-		ms, err := probe()
-		if err != nil {
-			continue
-		}
-		if ms > 0 {
+		if ms, err := probe(); err == nil && ms >= 0 {
 			samples = append(samples, ms)
 		}
 	}
 	if len(samples) == 0 {
 		return 0, fmt.Errorf("latency probe failed")
 	}
-	// Insertion-sort tiny slice, pick median.
-	for i := 1; i < len(samples); i++ {
-		for j := i; j > 0 && samples[j] < samples[j-1]; j-- {
-			samples[j], samples[j-1] = samples[j-1], samples[j]
-		}
-	}
+	slices.Sort(samples)
 	return samples[len(samples)/2], nil
 }
 
-// --- Orchestration -------------------------------------------------------
+// ProbeLatency measures lightweight TCP handshake RTT to well-known anycast
+// resolvers without transferring payload data. Used by the bandwidth monitor.
+func ProbeLatency(ctx context.Context) (float64, error) {
+	dialer := net.Dialer{Timeout: 2500 * time.Millisecond}
+	hosts := []string{"1.1.1.1:443", "8.8.8.8:443"}
 
-// Run executes the full test: discover targets, download, upload, latency.
-// It streams Phase transitions on p.Phases, Samples on p.Samples, and a final
-// Result on p.Result. Always emits a Result (best-effort partials on cancel).
+	var samples []float64
+	for _, addr := range hosts {
+		for range 3 {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			start := time.Now()
+			conn, err := dialer.DialContext(ctx, "tcp", addr)
+			if err != nil {
+				break
+			}
+			ms := float64(time.Since(start).Microseconds()) / 1000.0
+			conn.Close()
+			if ms > 0 {
+				samples = append(samples, ms)
+			}
+		}
+		if len(samples) > 0 {
+			break
+		}
+	}
+	if len(samples) == 0 {
+		return 0, fmt.Errorf("network unreachable")
+	}
+	slices.Sort(samples)
+	return samples[len(samples)/2], nil
+}
+
+// Run executes a full speed test with the given connections and phase duration.
 func Run(ctx context.Context, p *Progress, connections int, duration time.Duration) {
-	if connections <= 0 {
-		connections = DefaultConnections
+	RunWithConfig(ctx, p, Config{
+		Connections: connections,
+		Duration:    duration,
+	})
+}
+
+// RunWithConfig executes a speed test using cfg and streams progress to p.
+func RunWithConfig(ctx context.Context, p *Progress, cfg Config) {
+	if cfg.Connections <= 0 {
+		cfg.Connections = DefaultConnections
 	}
-	if duration <= 0 {
-		duration = DefaultDuration
+	if cfg.Duration <= 0 {
+		cfg.Duration = DefaultDuration
 	}
+	endpoint := cfg.ConfigURL
+	if endpoint == "" {
+		endpoint = fmt.Sprintf(defaultConfigURL, cfg.Connections)
+	}
+
+	client := newTransferClient(cfg.Connections)
+	defer client.CloseIdleConnections()
 
 	var (
 		dlBytes, ulBytes uint64
+		dlDur, ulDur     time.Duration
 		dlPeak, ulPeak   float64
 		ping             float64
+		serverName       string
+		runErr           error
 	)
-	// Ensure the UI always gets a final Result, even on cancel/error mid-run.
+
 	defer func() {
+		if runErr != nil {
+			p.SetErr(runErr)
+		}
 		sendPhase(p, PhaseDone)
 		select {
 		case p.Result <- Result{
-			DownloadMbps: bytesToMbps(dlBytes, duration),
-			UploadMbps:   bytesToMbps(ulBytes, duration),
+			DownloadMbps: bytesToMbps(dlBytes, dlDur),
+			UploadMbps:   bytesToMbps(ulBytes, ulDur),
 			PingMs:       ping,
 			DownloadPeak: dlPeak,
 			UploadPeak:   ulPeak,
+			Server:       serverName,
+			Err:          runErr,
 		}:
 		default:
 		}
 	}()
 
-	// Phase: finding servers.
 	sendPhase(p, PhaseFinding)
-	urls, names, region, err := fetchTargets(connections)
+	urls, names, region, err := fetchTargets(ctx, client, endpoint)
 	if err != nil {
-		p.Err = err
+		runErr = err
 		return
 	}
-	p.URLs = urls
 	if region != "" {
-		p.ServerName = region
+		serverName = region
 	} else if len(names) > 0 {
-		p.ServerName = names[0]
+		serverName = names[0]
 	}
+	p.SetServerName(serverName)
 
-	// Phase: connected — hold a brief, explicit beat so the transition from
-	// "finding servers" to live numbers reads as deliberate, not instant.
 	sendPhase(p, PhaseConnected)
-	select {
-	case <-time.After(900 * time.Millisecond):
-	case <-ctx.Done():
-		return
+	if !cfg.SkipPause {
+		select {
+		case <-time.After(connectedPause):
+		case <-ctx.Done():
+			return
+		}
 	}
 
-	// Phase: download.
 	sendPhase(p, PhaseDownload)
-	dlCounter := &counter{}
-	dlPeak = runTimedPhase(ctx, urls, duration, dlCounter, false, p, PhaseDownload)
-	dlBytes = dlCounter.value()
+	dlBytes, dlPeak, dlDur = runTimedPhase(ctx, client, urls, cfg.Connections, cfg.Duration, nil, p, PhaseDownload)
 	if ctx.Err() != nil {
 		return
 	}
 
-	// Phase: upload.
 	sendPhase(p, PhaseUpload)
-	ulCounter := &counter{}
-	ulPeak = runTimedPhase(ctx, urls, duration, ulCounter, true, p, PhaseUpload)
-	ulBytes = ulCounter.value()
+	payload := makeUploadPayload(uploadChunkSize)
+	ulBytes, ulPeak, ulDur = runTimedPhase(ctx, client, urls, cfg.Connections, cfg.Duration, payload, p, PhaseUpload)
 	if ctx.Err() != nil {
 		return
 	}
 
-	// Phase: latency (headers-only RTT — must stay fast).
 	sendPhase(p, PhaseLatency)
-	if ms, err := measureLatency(ctx, urls[0]); err == nil {
+	if ms, err := measureLatency(ctx, client, urls[0]); err == nil {
 		ping = ms
 	}
 }
 
-// momentarily not draining (or the buffer is full) we drop the message rather
-// than block the engine — the model's phase watchdog covers any missed
-// transition, so the UI can never stall on a blocked send here.
+func runTimedPhase(
+	ctx context.Context,
+	client *http.Client,
+	urls []string,
+	connections int,
+	duration time.Duration,
+	payload []byte,
+	p *Progress,
+	ph Phase,
+) (uint64, float64, time.Duration) {
+	c := &byteCounter{}
+	sctx, cancel := context.WithCancel(ctx)
+	peakCh := make(chan float64, 1)
+
+	go func() {
+		peakCh <- sampleLoop(sctx, c, p.Samples, ph)
+	}()
+
+	elapsed := runWorkers(ctx, client, urls, connections, duration, c, payload)
+	cancel()
+
+	peak := <-peakCh
+	return c.load(), peak, elapsed
+}
+
+func sampleLoop(ctx context.Context, c *byteCounter, live chan<- Sample, ph Phase) float64 {
+	ticker := time.NewTicker(sampleInterval)
+	defer ticker.Stop()
+
+	var (
+		last  uint64
+		lastT = time.Now()
+		peak  float64
+	)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return peak
+		case now := <-ticker.C:
+			cur := c.load()
+			dt := now.Sub(lastT).Seconds()
+			var rate float64
+			if dt > 0 && cur >= last {
+				rate = float64(cur-last) / dt
+			}
+			last, lastT = cur, now
+
+			if mbps := BytesPerSecToMbps(rate); mbps > peak {
+				peak = mbps
+			}
+			sendSample(live, Sample{Phase: ph, Bytes: cur, Rate: rate, At: now})
+		}
+	}
+}
+
 func sendPhase(p *Progress, ph Phase) {
 	select {
 	case p.Phases <- ph:
@@ -457,99 +564,23 @@ func sendPhase(p *Progress, ph Phase) {
 	}
 }
 
-// sendSample delivers one instantaneous speed sample to the live UI bridge.
-// Like sendPhase it is non-blocking: if the model is momentarily not draining
-// the channel we drop the sample rather than stall the engine (the next tick
-// covers it).
-func sendSample(p *Progress, s Sample) bool {
+func sendSample(ch chan<- Sample, s Sample) bool {
 	select {
-	case p.Samples <- s:
+	case ch <- s:
 		return true
 	default:
 		return false
 	}
 }
 
-// runTimedPhase opens parallel connections for `duration`, counting bytes into
-// c. Samples are forwarded to p.Samples (for live UI) AND collected locally to
-// compute the peak rate. The sampler is stopped via a child context before the
-// local channel is drained and closed, avoiding a send-on-closed-channel race.
-func runTimedPhase(ctx context.Context, urls []string, duration time.Duration, c *counter, doPost bool, p *Progress, ph Phase) float64 {
-	local := make(chan Sample, 128)
-	sctx, cancel := context.WithCancel(ctx)
-	peakDone := make(chan float64, 1)
-	go func() {
-		var peak float64
-		for s := range local {
-			if mbps := BytesPerSecToMbps(s.Rate); mbps > peak {
-				peak = mbps
-			}
-		}
-		peakDone <- peak
-	}()
-	go sampleLoop(sctx, c, local, p.Samples, ph)
-	runPhase(ctx, urls, duration, c, doPost)
-	cancel() // stop the sampler goroutine
-
-	select {
-	case peak := <-peakDone:
-		return peak
-	case <-time.After(duration + 5*time.Second):
+func bytesToMbps(n uint64, d time.Duration) float64 {
+	if d <= 0 || n == 0 {
 		return 0
 	}
+	return BytesPerSecToMbps(float64(n) / d.Seconds())
 }
 
-// sampleLoop periodically snapshots the counter and emits a Sample tagged with
-// the active phase. Each sample is sent to both out (local peak math) and
-// live (the UI bridge); both sends respect ctx cancellation.
-func sampleLoop(ctx context.Context, c *counter, out chan<- Sample, live chan<- Sample, ph Phase) {
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	defer close(out)
-	var last uint64
-	var lastT = time.Now()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			now := time.Now()
-			cur := c.value()
-			dt := now.Sub(lastT).Seconds()
-			var rate float64
-			if dt > 0 {
-				rate = float64(cur-last) / dt
-			}
-			last, lastT = cur, now
-			s := Sample{Phase: ph, Bytes: cur, Rate: rate, At: now}
-			// Forward to the local collector (peak math) and the live UI
-			// bridge. Either send may be blocked/closed; ctx cancellation
-			// takes priority so we never leak.
-			select {
-			case out <- s:
-			case <-ctx.Done():
-				return
-			}
-			select {
-			case live <- s:
-			default:
-			}
-		}
-	}
-}
-
-// --- Unit helpers --------------------------------------------------------
-
-func bytesToMbps(bytes uint64, d time.Duration) float64 {
-	if d <= 0 {
-		return 0
-	}
-	return BytesPerSecToMbps(float64(bytes) / d.Seconds())
-}
-
-// BytesPerSecToMbps converts a raw byte/sec rate into megabits per second.
+// BytesPerSecToMbps converts bytes/sec to megabits/sec.
 func BytesPerSecToMbps(bps float64) float64 {
-	const bitsPerByte = 8
-	const mega = 1_000_000
-	return (bps * bitsPerByte) / mega
+	return (bps * 8) / 1_000_000
 }

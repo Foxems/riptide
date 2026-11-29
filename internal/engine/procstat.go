@@ -1,29 +1,47 @@
 package engine
 
-import "sort"
+import (
+	"context"
+	"slices"
+)
 
-// ProcUse is one process observed holding network connections.
+// ProcUse represents a process currently holding network sockets.
 type ProcUse struct {
 	Name  string
 	Conns int
 }
 
-// ActiveProcs returns processes that currently hold network connections,
-// keyed by process name with the number of connections. It is best-effort and
-// never errors: on unsupported platforms it returns an empty map. No elevated
-// privileges are required — it only enumerates sockets, not their byte counts.
+// ActiveProcs returns active processes mapped to their open socket count.
+// Best-effort and never errors; returns an empty map when unavailable.
 func ActiveProcs() map[string]int {
+	return ActiveProcsContext(context.Background())
+}
+
+// ActiveProcsContext is the context-aware variant of ActiveProcs.
+func ActiveProcsContext(ctx context.Context) map[string]int {
 	out := map[string]int{}
-	collectActiveProcs(out)
+	collectActiveProcs(ctx, out)
 	return out
 }
 
-// sortedProcUses turns the connection map into a stable, name-sorted slice.
-func sortedProcUses(m map[string]int) []ProcUse {
+// SortedProcUses turns a process socket map into a deterministic slice
+// ordered by connection count descending, then name ascending.
+func SortedProcUses(m map[string]int) []ProcUse {
 	out := make([]ProcUse, 0, len(m))
 	for name, n := range m {
 		out = append(out, ProcUse{Name: name, Conns: n})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	slices.SortFunc(out, func(a, b ProcUse) int {
+		if a.Conns != b.Conns {
+			return b.Conns - a.Conns
+		}
+		if a.Name < b.Name {
+			return -1
+		}
+		if a.Name > b.Name {
+			return 1
+		}
+		return 0
+	})
 	return out
 }

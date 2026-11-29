@@ -167,8 +167,8 @@ func (m *model) Update(msg tea.Msg) (tea.Cmd, bool) {
 
 	case phaseMsg:
 		m.phase = msg.phase
-		if msg.phase == engine.PhaseConnected && m.progress.ServerName != "" {
-			m.serverName = m.progress.ServerName
+		if msg.phase == engine.PhaseConnected && m.progress.GetServerName() != "" {
+			m.serverName = m.progress.GetServerName()
 		}
 		if msg.phase == engine.PhaseDownload || msg.phase == engine.PhaseUpload {
 			m.phaseStart = time.Now()
@@ -194,8 +194,8 @@ func (m *model) Update(msg tea.Msg) (tea.Cmd, bool) {
 		m.result = msg.result
 		m.gotResult = true
 		m.phase = engine.PhaseDone
-		if m.progress != nil && m.progress.Err != nil {
-			m.err = m.progress.Err
+		if m.progress != nil && m.progress.GetErr() != nil {
+			m.err = m.progress.GetErr()
 		}
 		if m.result.DownloadMbps > 0 {
 			m.dlTarget = m.result.DownloadMbps
