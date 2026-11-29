@@ -2,24 +2,24 @@ package ui
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
 	apptheme "github.com/Foxemsx/riptide/internal/theme"
 	"github.com/Foxemsx/riptide/internal/update"
 )
 
-// Layout thresholds for a responsive menu.
 const (
-	horizontalThreshold = 100 // below this → vertical stack
-	gridThreshold       = 88  // wide enough for 2×2 grid
-	menuTickInterval    = 100 * time.Millisecond
+	menuGridMinWidth = 82
+	menuTickInterval = 60 * time.Millisecond
 )
 
-// screenID identifies which destination the menu routes to.
 type screenID int
 
 const (
@@ -30,7 +30,6 @@ const (
 	screenExit
 )
 
-// menuItem is one selectable box in the startup menu.
 type menuItem struct {
 	title    string
 	subtitle string
@@ -40,26 +39,8 @@ type menuItem struct {
 	badge    string
 }
 
-// updateCheckMsg carries the background GitHub release check.
 type updateCheckMsg struct{ result update.Result }
-
-// menuModel is the startup screen.
-type menuModel struct {
-	theme   apptheme.Theme
-	compact bool
-	width   int
-	height  int
-	cursor  int
-	hovered int
-	pulse   float64
-	spinner spinner.Model
-	items   []menuItem
-
-	version      string
-	updateStatus updateStatus
-	updateRes    update.Result
-	chipHover    bool
-}
+type menuTickMsg struct{}
 
 type updateStatus int
 
@@ -69,9 +50,32 @@ const (
 	updateFailed
 )
 
+type boxRect struct{ x, y, w, h int }
+
+type menuModel struct {
+	theme   apptheme.Theme
+	compact bool
+	width   int
+	height  int
+	cursor  int
+	hovered int
+	phase   float64
+	spinner spinner.Model
+	items   []menuItem
+
+	version      string
+	updateStatus updateStatus
+	updateRes    update.Result
+	chipHover    bool
+
+	// Cached hitboxes from the last render so mouse interaction matches visual layout.
+	cardRects  []boxRect
+	updateRect boxRect
+}
+
 func newMenuModel(theme apptheme.Theme, compact bool, version string) *menuModel {
 	s := spinner.New()
-	s.Spinner = spinner.Dot
+	s.Spinner = spinner.MiniDot
 	s.Style = lipgloss.NewStyle().Foreground(theme.Highlight)
 	if version == "" {
 		version = "dev"
@@ -90,24 +94,36 @@ func newMenuModel(theme apptheme.Theme, compact bool, version string) *menuModel
 		},
 		items: []menuItem{
 			{
-				title: "Speed Test", subtitle: "one-shot DL · UL · ping", screen: screenTest, hotkey: "1",
-				features: []string{"Download + upload + latency", "~10s timed phases", "Save & compare runs"},
+				title:    "Speed Test",
+				subtitle: "Download, upload & latency",
+				screen:   screenTest,
+				hotkey:   "1",
+				features: []string{"Parallel multi-stream phases", "Auto-saved history & averages", "Streaming & gaming verdict"},
 				badge:    "ONE-SHOT",
 			},
 			{
-				title: "Bandwidth", subtitle: "live monitor · real traffic", screen: screenMonitor, hotkey: "2",
-				features: []string{"Real PC throughput", "Session peaks", "Zero generated traffic"},
+				title:    "Bandwidth",
+				subtitle: "Live OS traffic monitor",
+				screen:   screenMonitor,
+				hotkey:   "2",
+				features: []string{"Real interface throughput", "Session peaks, totals & ping", "Active network apps view"},
 				badge:    "LIVE",
 			},
 			{
-				title: "Settings", subtitle: "themes · history · install", screen: screenSettings, hotkey: "3",
-				features: []string{"11 color themes", "Searchable settings", "Database & uninstall"},
-				badge:    "TUNE",
+				title:    "Settings",
+				subtitle: "Themes, data & project info",
+				screen:   screenSettings,
+				hotkey:   "3",
+				features: []string{fmt.Sprintf("%d built-in color themes", len(apptheme.All)), "Live theme preview & search", "Reset history & uninstall info"},
+				badge:    "CONFIG",
 			},
 			{
-				title: "Exit", subtitle: "quit riptide cleanly", screen: screenExit, hotkey: "4",
-				features: []string{"Cancel any running test", "Clean shutdown", "See you next wave"},
-				badge:    "",
+				title:    "Exit",
+				subtitle: "Quit riptide cleanly",
+				screen:   screenExit,
+				hotkey:   "4",
+				features: []string{"Stops active probes cleanly", "Restores terminal palette", "See you next wave"},
+				badge:    "QUIT",
 			},
 		},
 	}
@@ -130,50 +146,43 @@ func (m *menuModel) tickCmd() tea.Cmd {
 	return tea.Tick(menuTickInterval, func(time.Time) tea.Msg { return menuTickMsg{} })
 }
 
-type menuTickMsg struct{}
-
 func (m *menuModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "ctrl+c", "esc":
-			return tea.Quit, false
+			return tea.Quit, true
 		case "left", "h":
 			m.move(-1)
-			return nil, false
 		case "right", "l":
 			m.move(1)
-			return nil, false
 		case "up", "k":
-			m.moveUp()
-			return nil, false
+			m.moveVertical(-1)
 		case "down", "j":
-			m.moveDown()
-			return nil, false
+			m.moveVertical(1)
 		case "1", "2", "3", "4":
 			for i, it := range m.items {
 				if it.hotkey == msg.String() {
 					m.cursor = i
-					return m.selectCurrent(), false
+					return m.selectCurrent()
 				}
 			}
 		case "enter", " ":
-			return m.selectCurrent(), false
+			return m.selectCurrent()
 		case "g":
 			return m.openUpdateLink(), false
 		}
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		return nil, false
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return cmd, false
 	case menuTickMsg:
-		m.pulse = m.pulse + 0.08
-		if m.pulse > 1 {
-			m.pulse = 0
+		m.phase += 0.025
+		if m.phase >= 1 {
+			m.phase -= 1
 		}
 		return m.tickCmd(), false
 	case updateCheckMsg:
@@ -186,34 +195,27 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 		if m.updateRes.OpenURL == "" {
 			m.updateRes.OpenURL = update.RepoURL
 		}
-		return nil, false
 	case tea.MouseMsg:
 		switch {
 		case msg.Action == tea.MouseActionMotion:
-			chip := m.updateChipRect()
-			m.chipHover = pointInRect(msg.X, msg.Y, chip)
+			m.chipHover = pointInRect(msg.X, msg.Y, m.updateRect)
 			hit := -1
-			for i, box := range m.boxRects() {
-				if msg.X >= box.x && msg.X < box.x+box.w &&
-					msg.Y >= box.y && msg.Y < box.y+box.h {
+			for i, r := range m.cardRects {
+				if pointInRect(msg.X, msg.Y, r) {
 					hit = i
 					break
 				}
 			}
-			if hit != m.hovered {
-				m.hovered = hit
-				return nil, false
-			}
+			m.hovered = hit
 		case msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress:
-			if pointInRect(msg.X, msg.Y, m.updateChipRect()) {
+			if pointInRect(msg.X, msg.Y, m.updateRect) {
 				return m.openUpdateLink(), false
 			}
-			for i, box := range m.boxRects() {
-				if msg.X >= box.x && msg.X < box.x+box.w &&
-					msg.Y >= box.y && msg.Y < box.y+box.h {
+			for i, r := range m.cardRects {
+				if pointInRect(msg.X, msg.Y, r) {
 					m.cursor = i
 					m.hovered = -1
-					return m.selectCurrent(), false
+					return m.selectCurrent()
 				}
 			}
 		}
@@ -222,10 +224,7 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 }
 
 func pointInRect(x, y int, r boxRect) bool {
-	if r.w <= 0 || r.h <= 0 {
-		return false
-	}
-	return x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h
+	return r.w > 0 && r.h > 0 && x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h
 }
 
 func (m *menuModel) openUpdateLink() tea.Cmd {
@@ -233,9 +232,8 @@ func (m *menuModel) openUpdateLink() tea.Cmd {
 	if url == "" {
 		url = update.RepoURL
 	}
-	u := url
 	return func() tea.Msg {
-		_ = openURL(u)
+		_ = openURL(url)
 		return nil
 	}
 }
@@ -245,426 +243,155 @@ func (m *menuModel) move(delta int) {
 	m.hovered = -1
 }
 
-func (m *menuModel) moveUp() {
-	mode, _, _, _, _, _ := m.computeLayout()
-	if mode == "grid" {
-		if m.cursor >= 2 {
-			m.cursor -= 2
-		} else {
-			m.cursor += 2
-			if m.cursor >= len(m.items) {
-				m.cursor = len(m.items) - 1
-			}
+func (m *menuModel) moveVertical(dir int) {
+	if m.isGrid() {
+		next := m.cursor + dir*2
+		if next < 0 {
+			next += len(m.items)
+		} else if next >= len(m.items) {
+			next -= len(m.items)
 		}
+		m.cursor = next
 	} else {
-		m.move(-1)
+		m.move(dir)
 	}
 	m.hovered = -1
 }
 
-func (m *menuModel) moveDown() {
-	mode, _, _, _, _, _ := m.computeLayout()
-	if mode == "grid" {
-		if m.cursor < 2 {
-			m.cursor += 2
-			if m.cursor >= len(m.items) {
-				m.cursor = len(m.items) - 1
-			}
-		} else {
-			m.cursor -= 2
-		}
-	} else {
-		m.move(1)
-	}
-	m.hovered = -1
-}
-
-func (m *menuModel) selectCurrent() tea.Cmd {
+func (m *menuModel) selectCurrent() (tea.Cmd, bool) {
 	switch m.items[m.cursor].screen {
 	case screenTest:
-		return menuSelectCmd(screenTest)
+		return menuSelectCmd(screenTest), false
 	case screenMonitor:
-		return menuSelectCmd(screenMonitor)
+		return menuSelectCmd(screenMonitor), false
 	case screenSettings:
-		return menuSelectCmd(screenSettings)
+		return menuSelectCmd(screenSettings), false
 	default:
-		return tea.Quit
+		return tea.Quit, true
 	}
 }
 
-type boxRect struct{ x, y, w, h int }
-
-func (m *menuModel) headerHeight() int {
-	if m.compact {
-		return 4
-	}
-	return 10
-}
-
-// layoutHeight is the vertical space used for the centered menu (excludes update chip strip).
-func (m *menuModel) layoutHeight() int {
-	h := m.height
-	if h <= 0 {
-		h = 30
-	}
+func (m *menuModel) isGrid() bool {
 	w := m.width
 	if w <= 0 {
 		w = 100
 	}
-	if w < 56 {
-		return h
-	}
-	// Reserve room for chip + spacer when the chip will be drawn.
-	chipH := 5 // border + 3 lines + padding — fixed so layout is stable while checking
-	footerH := chipH + 1
-	if h-footerH >= 12 {
-		return h - footerH
-	}
-	return h
+	return w >= menuGridMinWidth
 }
 
-func (m *menuModel) computeLayout() (mode string, boxW, boxH, startY, startX int, gap int) {
-	w, h := m.width, m.layoutHeight()
+func (m *menuModel) useCompactLayout() bool {
+	return m.compact || (m.height > 0 && m.height < 33)
+}
+
+func (m *menuModel) View() string {
+	w, h := m.width, m.height
 	if w <= 0 {
 		w = 100
 	}
 	if h <= 0 {
-		h = 30
-	}
-	gap = 2
-	boxH = 14 // room for badge + bottom pad so labels stay inside the fill
-	num := len(m.items)
-
-	if num == 4 && w >= gridThreshold {
-		mode = "grid"
-		boxW = min((w-8-gap)/2, 34)
-		if boxW < 22 {
-			boxW = 22
-		}
-		totalW := boxW*2 + gap
-		totalH := m.headerHeight() + 1 + boxH*2 + gap + 2
-		startY = (h - totalH) / 2
-		if startY < 0 {
-			startY = 0
-		}
-		startX = (w - totalW) / 2
-		if startX < 0 {
-			startX = 0
-		}
-		return
+		h = 32
 	}
 
-	boxW = m.boxWidth(w, num)
-	mode = "horizontal"
-	if w < horizontalThreshold {
-		mode = "vertical"
-		boxW = min(w-6, 48)
-	}
+	grid := m.isGrid()
+	shortCards := h < 27
+	gap := 2
 
-	totalW := num * boxW
-	if mode != "vertical" {
-		totalW += (num - 1) * gap
-	}
-	stackH := m.headerHeight() + 1
-	if mode == "vertical" {
-		stackH += num*boxH + (num - 1)
+	var cardW int
+	if grid {
+		cardW = min((w-8-gap)/2, 38)
+		cardW = max(cardW, 30)
 	} else {
-		stackH += boxH
+		cardW = min(w-6, 52)
+		cardW = max(cardW, 30)
 	}
-	startY = (h - stackH) / 2
-	if startY < 0 {
-		startY = 0
-	}
-	startX = (w - totalW) / 2
-	if startX < 0 {
-		startX = 0
-	}
-	return
-}
 
-func min(a, b int) int {
-	if a < b {
-		return a
+	var header string
+	if m.useCompactLayout() {
+		header = renderCompactBar(m.theme, "", "Measure & monitor your network")
+	} else {
+		header = renderBrandHeader(m.theme, "Measure & monitor your network from the terminal", m.phase)
 	}
-	return b
-}
-
-func (m *menuModel) boxRects() []boxRect {
-	mode, boxW, boxH, startY, startX, gap := m.computeLayout()
-	rects := make([]boxRect, len(m.items))
-	boxesY := startY + m.headerHeight() + 1
-
-	switch mode {
-	case "vertical":
-		for i := range m.items {
-			rects[i] = boxRect{x: startX, y: boxesY + i*(boxH+1), w: boxW, h: boxH}
-		}
-	case "grid":
-		for i := range m.items {
-			col := i % 2
-			row := i / 2
-			rects[i] = boxRect{
-				x: startX + col*(boxW+gap),
-				y: boxesY + row*(boxH+gap),
-				w: boxW,
-				h: boxH,
-			}
-		}
-	default:
-		for i := range m.items {
-			rects[i] = boxRect{x: startX + i*(boxW+gap), y: boxesY, w: boxW, h: boxH}
-		}
-	}
-	return rects
-}
-
-func (m *menuModel) boxWidth(termW, num int) int {
-	if num < 1 {
-		num = 4
-	}
-	maxEach := 28
-	each := (termW - 4 - (num-1)*2) / num
-	if each > maxEach {
-		each = maxEach
-	}
-	if each < 18 {
-		each = 18
-	}
-	return each
-}
-
-func (m *menuModel) View() string {
-	mode, boxW, _, _, _, gap := m.computeLayout()
 
 	boxes := make([]string, len(m.items))
 	for i, it := range m.items {
-		boxes[i] = m.renderBox(i, it, boxW)
+		boxes[i] = m.renderCard(i, it, cardW, shortCards)
 	}
 
 	var cards string
-	switch mode {
-	case "vertical":
-		parts := make([]string, len(boxes))
-		for i, b := range boxes {
-			if i < len(boxes)-1 {
-				parts[i] = lipgloss.NewStyle().MarginBottom(1).Render(b)
-			} else {
-				parts[i] = b
-			}
-		}
-		cards = lipgloss.JoinVertical(lipgloss.Left, parts...)
-	case "grid":
-		row0 := lipgloss.JoinHorizontal(lipgloss.Top,
-			lipgloss.NewStyle().MarginRight(gap).Render(boxes[0]),
-			boxes[1],
-		)
-		row1 := lipgloss.JoinHorizontal(lipgloss.Top,
-			lipgloss.NewStyle().MarginRight(gap).Render(boxes[2]),
-			boxes[3],
-		)
-		cards = lipgloss.JoinVertical(lipgloss.Center, row0, lipgloss.NewStyle().Height(1).Render(""), row1)
-	default:
-		parts := make([]string, len(boxes))
-		for i, b := range boxes {
-			if i < len(boxes)-1 {
-				parts[i] = lipgloss.NewStyle().MarginRight(gap).Render(b)
-			} else {
-				parts[i] = b
-			}
-		}
-		cards = lipgloss.JoinHorizontal(lipgloss.Top, parts...)
-	}
-
-	hl := lipgloss.NewStyle().Foreground(m.theme.Highlight).Bold(true)
-	mt := lipgloss.NewStyle().Foreground(m.theme.Muted)
-	hint := lipgloss.JoinHorizontal(lipgloss.Center,
-		hl.Render("←→↑↓"), mt.Render(" move  ·  "),
-		hl.Render("1–4"), mt.Render(" pick  ·  "),
-		hl.Render("enter"), mt.Render(" select  ·  "),
-		hl.Render("g"), mt.Render(" github  ·  "),
-		hl.Render("q"), mt.Render(" quit  ·  "),
-		hl.Render("t"), mt.Render(" compact"),
-	)
-
-	var header string
-	if m.compact {
-		header = renderCompactHeader("Choose how you'd like to measure your connection")
+	if grid {
+		rowGap := lipgloss.NewStyle().Background(m.theme.AppBg).Width(gap).Render(strings.Repeat(" ", gap))
+		row0 := lipgloss.JoinHorizontal(lipgloss.Top, boxes[0], rowGap, boxes[1])
+		row1 := lipgloss.JoinHorizontal(lipgloss.Top, boxes[2], rowGap, boxes[3])
+		cards = lipgloss.JoinVertical(lipgloss.Center, row0, row1)
 	} else {
-		header = renderHeader("Choose how you'd like to measure your connection")
+		cards = lipgloss.JoinVertical(lipgloss.Center, boxes...)
 	}
 
-	rule := lipgloss.NewStyle().Foreground(m.theme.Border).Render(strings.Repeat("─", 36))
+	statusStrip := m.renderStatusStrip(lipgloss.Width(cards))
+
+	hint := renderKeyBar(m.theme,
+		keyHint{"←→↑↓", "move"},
+		keyHint{"1–4", "pick"},
+		keyHint{"enter", "open"},
+		keyHint{"g", "github"},
+		keyHint{"t", "compact"},
+		keyHint{"q", "quit"},
+	)
 
 	stack := lipgloss.JoinVertical(lipgloss.Center,
 		header,
-		rule,
 		"",
 		cards,
+		"",
+		statusStrip,
 		"",
 		hint,
 	)
 
-	w, h := m.width, m.height
-	if w <= 0 {
-		w = 100
-	}
-	if h <= 0 {
-		h = 30
-	}
+	// Recompute exact hitboxes from measured dimensions so clicks align accurately.
+	m.updateHitboxes(w, h, header, cards, boxes, statusStrip, stack, grid, gap)
 
-	chip := m.renderUpdateChip()
-	if chip == "" || w < 56 {
-		return apptheme.PaintScreen(m.theme, w, h, stack)
-	}
-
-	bg := m.theme.AppBg
-	chipBlock := lipgloss.NewStyle().
-		PaddingRight(1).
-		PaddingBottom(0).
-		Background(bg).
-		Render(chip)
-	chipH := lipgloss.Height(chipBlock)
-	if chipH < 1 {
-		chipH = 1
-	}
-	// Leave a 1-row gap above the chip strip so cards don't collide.
-	footerH := chipH + 1
-	mainH := h - footerH
-	if mainH < 12 {
-		return apptheme.PaintScreen(m.theme, w, h, stack)
-	}
-
-	main := lipgloss.Place(
-		w, mainH,
-		lipgloss.Center, lipgloss.Center,
-		stack,
-		lipgloss.WithWhitespaceBackground(bg),
-	)
-	// Spacer row + right-aligned chip.
-	spacer := lipgloss.NewStyle().Width(w).Height(1).Background(bg).Render("")
-	footer := lipgloss.Place(
-		w, chipH,
-		lipgloss.Right, lipgloss.Bottom,
-		chipBlock,
-		lipgloss.WithWhitespaceBackground(bg),
-	)
-	return lipgloss.JoinVertical(lipgloss.Left, main, spacer, footer)
+	return apptheme.PaintScreen(m.theme, w, h, stack)
 }
 
-// updateChipRect is the absolute terminal rect of the update chip (for mouse).
-func (m *menuModel) updateChipRect() boxRect {
-	w, h := m.width, m.height
-	if w <= 0 || h <= 0 || w < 56 {
-		return boxRect{}
-	}
-	chip := m.renderUpdateChip()
-	if chip == "" {
-		return boxRect{}
-	}
-	chipW := lipgloss.Width(chip)
-	chipH := lipgloss.Height(chip)
-	if chipW <= 0 || chipH <= 0 {
-		return boxRect{}
-	}
-	// Matches View(): 1 spacer + chip at bottom-right with PaddingRight(1).
-	return boxRect{
-		x: w - chipW - 1,
-		y: h - chipH,
-		w: chipW,
-		h: chipH,
-	}
-}
+func (m *menuModel) updateHitboxes(w, h int, header, cards string, boxes []string, statusStrip, stack string, grid bool, gap int) {
+	stackH := lipgloss.Height(stack)
+	topY := max((h-stackH)/2, 0)
+	headerH := lipgloss.Height(header)
+	cardsY := topY + headerH + 1 // +1 for blank spacer row
+	cardsW := lipgloss.Width(cards)
+	cardsX := max((w-cardsW)/2, 0)
 
-func (m *menuModel) renderUpdateChip() string {
-	bg := m.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
-	muted := lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg)
-	fg := lipgloss.NewStyle().Foreground(m.theme.Foreground).Background(bg)
-
-	var border lipgloss.TerminalColor = m.theme.Border
-	if m.chipHover {
-		border = m.theme.AccentHL
-	}
-
-	var title, sub, linkLabel string
-	var titleStyle lipgloss.Style
-	url := m.updateRes.OpenURL
-	if url == "" {
-		url = update.RepoURL
-	}
-
-	switch m.updateStatus {
-	case updateChecking:
-		titleStyle = lipgloss.NewStyle().
-			Foreground(m.theme.Muted).Background(bg).Bold(true)
-		spin := m.spinner.View()
-		title = spin + " Checking for updates"
-		sub = "v" + strings.TrimPrefix(m.version, "v")
-		linkLabel = "github.com/Foxemsx/riptide"
-	case updateFailed:
-		titleStyle = lipgloss.NewStyle().
-			Foreground(m.theme.Muted).Background(bg).Bold(true)
-		title = "· Offline"
-		sub = "v" + strings.TrimPrefix(m.version, "v")
-		linkLabel = "github.com/Foxemsx/riptide"
-		url = update.RepoURL
-	default:
-		if m.updateRes.UpdateAvailable {
-			titleStyle = lipgloss.NewStyle().
-				Foreground(ink).Background(m.theme.AccentUL).Bold(true).Padding(0, 1)
-			title = "↑ Update available"
-			cur := displayVer(m.updateRes.Current)
-			lat := displayVer(m.updateRes.Latest)
-			sub = cur + "  →  " + lat
-			linkLabel = "Open release · click or g"
-			border = m.theme.AccentUL
-			if m.chipHover {
-				border = m.theme.AccentHL
-			}
-		} else {
-			titleStyle = lipgloss.NewStyle().
-				Foreground(ink).Background(m.theme.AccentHL).Bold(true).Padding(0, 1)
-			title = "✓ Up to date"
-			sub = displayVer(m.updateRes.Current)
-			if m.updateRes.Latest != "" {
-				sub = displayVer(m.updateRes.Latest)
-			}
-			linkLabel = "github.com/Foxemsx/riptide"
-			border = m.theme.AccentHL
-			if m.chipHover {
-				border = m.theme.AccentDL
-			}
+	m.cardRects = make([]boxRect, len(boxes))
+	if grid && len(boxes) == 4 {
+		bw0 := lipgloss.Width(boxes[0])
+		bh0 := lipgloss.Height(boxes[0])
+		bw1 := lipgloss.Width(boxes[1])
+		bw2 := lipgloss.Width(boxes[2])
+		bh2 := lipgloss.Height(boxes[2])
+		bw3 := lipgloss.Width(boxes[3])
+		m.cardRects[0] = boxRect{x: cardsX, y: cardsY, w: bw0, h: bh0}
+		m.cardRects[1] = boxRect{x: cardsX + bw0 + gap, y: cardsY, w: bw1, h: bh0}
+		m.cardRects[2] = boxRect{x: cardsX, y: cardsY + bh0, w: bw2, h: bh2}
+		m.cardRects[3] = boxRect{x: cardsX + bw2 + gap, y: cardsY + bh0, w: bw3, h: bh2}
+	} else {
+		y := cardsY
+		for i, b := range boxes {
+			bw, bh := lipgloss.Width(b), lipgloss.Height(b)
+			bx := max((w-bw)/2, 0)
+			m.cardRects[i] = boxRect{x: bx, y: y, w: bw, h: bh}
+			y += bh
 		}
 	}
 
-	link := hyperlink(url, muted.Render(linkLabel))
-	// Rebuild link with hover emphasis.
-	if m.chipHover {
-		link = hyperlink(url, lipgloss.NewStyle().
-			Foreground(m.theme.Download).Background(bg).Underline(true).
-			Render(linkLabel))
-	}
-
-	innerW := 30
-	line := func(s string) string {
-		return lipgloss.NewStyle().Width(innerW).Background(bg).Render(s)
-	}
-
-	body := strings.Join([]string{
-		line(titleStyle.Render(title)),
-		line(fg.Render(sub)),
-		line(link),
-	}, "\n")
-
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(border).
-		Background(bg).
-		Padding(0, 1).
-		Render(body)
+	stripW := lipgloss.Width(statusStrip)
+	stripH := lipgloss.Height(statusStrip)
+	stripY := cardsY + lipgloss.Height(cards) + 1
+	stripX := max((w-stripW)/2, 0)
+	m.updateRect = boxRect{x: stripX, y: stripY, w: stripW, h: stripH}
 }
 
-func (m *menuModel) renderBox(i int, it menuItem, cardWidth int) string {
+func (m *menuModel) renderCard(i int, it menuItem, cardWidth int, compactCard bool) string {
 	selected := i == m.cursor || (m.hovered >= 0 && i == m.hovered)
 
 	accent := m.theme.AccentDL
@@ -681,17 +408,14 @@ func (m *menuModel) renderBox(i int, it menuItem, cardWidth int) string {
 		fill = m.theme.MenuSelectExit
 	}
 
-	var bg lipgloss.TerminalColor
+	bg := m.theme.Surface()
 	if selected {
 		bg = fill
-	} else {
-		bg = m.theme.MenuIdleFill
 	}
 
-	innerW := cardWidth - 4
-	if innerW < 12 {
-		innerW = 12
-	}
+	innerW := max(cardWidth-4, 16)
+	ink := m.theme.InkColor()
+	sp := lipgloss.NewStyle().Background(bg).Render(" ")
 
 	cell := func(fg lipgloss.TerminalColor, bold bool) lipgloss.Style {
 		s := lipgloss.NewStyle().Foreground(fg).Background(bg)
@@ -700,88 +424,56 @@ func (m *menuModel) renderBox(i int, it menuItem, cardWidth int) string {
 		}
 		return s
 	}
-	space := lipgloss.NewStyle().Background(bg)
-	line := func(parts ...string) string {
-		joined := strings.Join(parts, "")
-		return lipgloss.NewStyle().Width(innerW).Background(bg).Inline(true).Render(joined)
+
+	var keyPill, titleTxt, badgeTxt string
+	if selected {
+		keyPill = chip(accent, ink, it.hotkey)
+		titleTxt = cell(m.theme.Foreground, true).Render(it.title)
+		badgeTxt = chip(accent, ink, it.badge)
+	} else {
+		keyPill = subtleChip(apptheme.Blend(bg, accent, 0.14), accent, it.hotkey)
+		titleTxt = cell(accent, true).Render(it.title)
+		badgeTxt = cell(m.theme.Muted, false).Render(it.badge)
 	}
 
-	ink := lipgloss.Color("#0a0e14")
-	var chip, titleBlock string
-	if selected {
-		if it.hotkey != "" {
-			chip = lipgloss.NewStyle().Foreground(ink).Background(accent).Bold(true).Padding(0, 1).Render(it.hotkey)
-		}
-		titleBlock = lipgloss.NewStyle().Foreground(ink).Background(accent).Bold(true).Padding(0, 1).Render(it.title)
-	} else {
-		if it.hotkey != "" {
-			chip = lipgloss.NewStyle().Foreground(accent).Background(bg).Bold(true).Padding(0, 1).Render(it.hotkey)
-		}
-		titleBlock = lipgloss.NewStyle().Foreground(accent).Background(bg).Bold(true).Padding(0, 1).Render(it.title)
-	}
-	titleRow := line(chip, space.Render(" "), titleBlock)
+	leftTitle := keyPill + sp + titleTxt
+	gapW := max(innerW-lipgloss.Width(leftTitle)-lipgloss.Width(badgeTxt), 1)
+	titleRow := fillLine(innerW, bg, leftTitle, lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", gapW)), badgeTxt)
 
 	subFG := m.theme.Muted
 	if selected {
 		subFG = m.theme.Foreground
 	}
-	subRow := line(space.Render("  "), cell(subFG, false).Render(it.subtitle))
+	subRow := fillLine(innerW, bg, cell(subFG, false).Render(truncate(it.subtitle, innerW)))
 
 	divCh := "─"
+	divCol := lipgloss.TerminalColor(m.theme.Border)
 	if selected {
 		divCh = "━"
+		divCol = accent
 	}
-	div := line(cell(accent, false).Render(strings.Repeat(divCh, min(innerW, 20))))
+	divRow := fillLine(innerW, bg, cell(divCol, false).Render(strings.Repeat(divCh, innerW)))
 
-	featRows := make([]string, 3)
-	for j := 0; j < 3; j++ {
+	rows := []string{titleRow, subRow, divRow}
+	maxFeats := 3
+	if compactCard {
+		maxFeats = 2
+	}
+	for j := range maxFeats {
 		if j < len(it.features) {
-			bullet := cell(accent, false).Render("› ")
-			if !selected {
-				bullet = cell(m.theme.Border, false).Render("· ")
+			bullet := cell(m.theme.Border, false).Render("· ")
+			txtCol := m.theme.Muted
+			if selected {
+				bullet = cell(accent, true).Render("› ")
+				txtCol = m.theme.Foreground
 			}
-			featRows[j] = line(space.Render(" "), bullet, cell(m.theme.Muted, false).Render(it.features[j]))
+			rows = append(rows, fillLine(innerW, bg, bullet, cell(txtCol, false).Render(truncate(it.features[j], innerW-2))))
 		} else {
-			featRows[j] = line("")
+			rows = append(rows, fillLine(innerW, bg, ""))
 		}
 	}
 
-	var badgeRow string
-	if it.badge != "" {
-		var badge string
-		if selected {
-			badge = lipgloss.NewStyle().Foreground(ink).Background(accent).Bold(true).Padding(0, 1).Render(it.badge)
-		} else {
-			badge = lipgloss.NewStyle().Foreground(accent).Background(bg).Bold(true).Render(" " + it.badge + " ")
-		}
-		badgeRow = line(space.Render(" "), badge)
-	} else if selected {
-		badgeRow = line(space.Render(" "), cell(accent, true).Render("↵ enter"))
-	} else {
-		badgeRow = line("")
-	}
-
-	topBar := line("")
-	if selected {
-		topBar = line(cell(accent, false).Render(strings.Repeat("▀", innerW)))
-	}
-
-	body := strings.Join([]string{
-		topBar,
-		titleRow,
-		subRow,
-		line(""),
-		div,
-		line(""),
-		featRows[0],
-		featRows[1],
-		featRows[2],
-		line(""),
-		badgeRow,
-		line(""), // keep TUNE / LIVE / etc. inside the selected fill
-	}, "\n")
-
-	var borderCol lipgloss.TerminalColor = m.theme.Border
+	borderCol := lipgloss.TerminalColor(m.theme.Border)
 	if selected {
 		borderCol = accent
 	}
@@ -790,39 +482,82 @@ func (m *menuModel) renderBox(i int, it menuItem, cardWidth int) string {
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(borderCol).
 		Background(bg).
-		Padding(1, 2).
+		Padding(0, 1).
 		Width(cardWidth).
-		Align(lipgloss.Left).
-		Render(body)
+		Render(strings.Join(rows, "\n"))
 
+	// Animated accent underline pulse beneath selected card.
+	totalW := lipgloss.Width(box)
 	if selected {
-		p := pulseFactor(m.pulse)
-		gw := int(float64(cardWidth) * (0.72 + 0.28*p))
-		if gw < cardWidth/2 {
-			gw = cardWidth / 2
-		}
-		if gw > cardWidth {
-			gw = cardWidth
-		}
-		bar := lipgloss.NewStyle().Foreground(accent).Bold(true).Render(strings.Repeat("▀", gw))
-		pad := (cardWidth - gw) / 2
-		if pad < 0 {
-			pad = 0
-		}
-		under := strings.Repeat(" ", pad) + bar
-		box = lipgloss.JoinVertical(lipgloss.Left, box, under)
-	} else {
-		box = lipgloss.JoinVertical(lipgloss.Left, box, strings.Repeat(" ", cardWidth))
+		pulse := 0.5 + 0.5*math.Sin(m.phase*2*math.Pi)
+		gw := max(int(float64(totalW)*(0.62+0.30*pulse)), 6)
+		gw = min(gw, totalW-2)
+		padL := (totalW - gw) / 2
+		padR := totalW - gw - padL
+		bar := lipgloss.NewStyle().Background(m.theme.AppBg).Render(strings.Repeat(" ", padL)) +
+			lipgloss.NewStyle().Foreground(accent).Background(m.theme.AppBg).Render(strings.Repeat("▀", gw)) +
+			lipgloss.NewStyle().Background(m.theme.AppBg).Render(strings.Repeat(" ", padR))
+		return lipgloss.JoinVertical(lipgloss.Left, box, bar)
 	}
-	return box
+	blank := lipgloss.NewStyle().Background(m.theme.AppBg).Render(strings.Repeat(" ", totalW))
+	return lipgloss.JoinVertical(lipgloss.Left, box, blank)
 }
 
-func pulseFactor(p float64) float64 {
-	frac := p - float64(int(p))
-	if frac < 0.5 {
-		return 0.6 + frac*0.8
+func (m *menuModel) renderStatusStrip(targetW int) string {
+	bg := m.theme.Surface()
+	ink := m.theme.InkColor()
+	sp := lipgloss.NewStyle().Background(bg).Render("  ")
+	sep := lipgloss.NewStyle().Foreground(m.theme.Border).Background(bg).Render("│")
+
+	themeSwatch := lipgloss.NewStyle().Foreground(m.theme.AccentDL).Background(bg).Render("●") +
+		lipgloss.NewStyle().Foreground(m.theme.AccentUL).Background(bg).Render("●") +
+		lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(" "+m.theme.Display)
+
+	verTxt := lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(displayVer(m.version))
+
+	var statusPart string
+	url := m.updateRes.OpenURL
+	if url == "" {
+		url = update.RepoURL
 	}
-	return 1.0 - (frac-0.5)*0.8
+
+	switch m.updateStatus {
+	case updateChecking:
+		statusPart = lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(m.spinner.View() + " checking updates")
+	case updateFailed:
+		statusPart = hyperlink(update.RepoURL, lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render("· offline · github"))
+	default:
+		if m.updateRes.UpdateAvailable {
+			lbl := fmt.Sprintf("↑ %s available", displayVer(m.updateRes.Latest))
+			statusPart = hyperlink(url, chip(m.theme.AccentUL, ink, lbl))
+		} else {
+			lbl := "✓ up to date"
+			st := lipgloss.NewStyle().Foreground(m.theme.Highlight).Background(bg).Bold(true)
+			if m.chipHover {
+				st = st.Underline(true)
+			}
+			statusPart = hyperlink(url, st.Render(lbl))
+		}
+	}
+
+	content := themeSwatch + sp + sep + sp + verTxt + sp + sep + sp + statusPart
+	borderCol := lipgloss.TerminalColor(m.theme.Border)
+	if m.chipHover {
+		borderCol = m.theme.AccentDL
+	} else if m.updateStatus == updateReady && m.updateRes.UpdateAvailable {
+		borderCol = m.theme.AccentUL
+	}
+
+	boxW := max(lipgloss.Width(content)+4, min(targetW, 56))
+	centered := lipgloss.PlaceHorizontal(boxW-4, lipgloss.Center, content, lipgloss.WithWhitespaceBackground(bg))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(borderCol).
+		Background(bg).
+		Padding(0, 1).
+		Width(boxW).
+		Render(centered)
 }
 
 func (m *menuModel) applyTheme(t apptheme.Theme) {
