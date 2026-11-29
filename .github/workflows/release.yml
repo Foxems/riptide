@@ -47,7 +47,12 @@ jobs:
           cache: true
 
       - name: Build release archives
-        run: make dist
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            make dist VERSION="${GITHUB_REF_NAME}"
+          else
+            make dist
+          fi
 
       - name: Verify checksums
         working-directory: dist

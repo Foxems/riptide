@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -17,6 +18,8 @@ import (
 var version = "dev"
 
 func main() {
+	ver := resolveVersion(version)
+
 	var (
 		themeFlag      = flag.String("theme", "", "color theme (overrides saved preference)")
 		modeFlag       = flag.String("mode", "menu", "start directly in a view: menu, speed, monitor, settings")
@@ -27,7 +30,7 @@ func main() {
 	)
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "riptide %s — terminal speed test & live bandwidth monitor\n\n", version)
+		fmt.Fprintf(os.Stderr, "riptide %s — terminal speed test & live bandwidth monitor\n\n", ver)
 		fmt.Fprintf(os.Stderr, "Usage:\n  riptide [flags]\n\nFlags:\n")
 		flag.PrintDefaults()
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
@@ -39,7 +42,7 @@ func main() {
 	flag.Parse()
 
 	if *versionFlag || *versionLong {
-		fmt.Printf("riptide %s\n", version)
+		fmt.Printf("riptide %s\n", ver)
 		return
 	}
 
@@ -88,7 +91,7 @@ func main() {
 		defer fmt.Fprint(os.Stdout, "\x1b]111\a\x1b]110\a")
 	}
 
-	app := ui.NewAppWithMode(t, *compactFlag, store, version, mode)
+	app := ui.NewAppWithMode(t, *compactFlag, store, ver, mode)
 	defer app.Close()
 
 	p := tea.NewProgram(app, tea.WithAltScreen(), tea.WithMouseCellMotion())
@@ -96,6 +99,44 @@ func main() {
 		fmt.Fprintf(os.Stderr, "riptide: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func resolveVersion(ldflagsVersion string) string {
+	return resolveVersionFromInfo(ldflagsVersion, debug.ReadBuildInfo)
+}
+
+func resolveVersionFromInfo(ldflagsVersion string, read func() (*debug.BuildInfo, bool)) string {
+	v := strings.TrimSpace(ldflagsVersion)
+	if v != "" && v != "dev" {
+		return v
+	}
+	info, ok := read()
+	if !ok || info == nil {
+		return "dev"
+	}
+	if mv := strings.TrimSpace(info.Main.Version); mv != "" && mv != "(devel)" {
+		return mv
+	}
+	var rev string
+	var dirty bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev != "" {
+		if len(rev) > 7 {
+			rev = rev[:7]
+		}
+		if dirty {
+			return "dev-" + rev + "-dirty"
+		}
+		return "dev-" + rev
+	}
+	return "dev"
 }
 
 func isKnownTheme(name string) bool {

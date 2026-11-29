@@ -152,10 +152,12 @@ install_from_release() {
 }
 
 install_from_source() {
+  ref="${1:-latest}"
   command -v go >/dev/null 2>&1 || die "Go toolchain not found. Install Go 1.23+ or download a release binary."
-  info "Building riptide from source with $(go version | awk '{print $3}')…"
+  info "Building riptide ($ref) from source with $(go version | awk '{print $3}')…"
   mkdir -p "$INSTALL_DIR"
-  GOBIN="$INSTALL_DIR" go install "github.com/$REPO/cmd/$BIN_NAME@main" \
+  GOBIN="$INSTALL_DIR" go install "github.com/$REPO/cmd/$BIN_NAME@$ref" \
+    || GOBIN="$INSTALL_DIR" go install "github.com/$REPO/cmd/$BIN_NAME@main" \
     || die "go install failed"
 }
 
@@ -219,7 +221,7 @@ main() {
   printf '\n%s≈ riptide installer%s %s(%s/%s)%s\n\n' "$C_CYAN$C_BOLD" "$C_RESET" "$C_DIM" "$os" "$arch" "$C_RESET"
 
   if [ "$FROM_SOURCE" -eq 1 ]; then
-    install_from_source
+    install_from_source "${VERSION:-latest}"
   else
     tag="$VERSION"
     if [ -z "$tag" ]; then
@@ -228,11 +230,11 @@ main() {
     if [ -n "$tag" ]; then
       if ! install_from_release "$os" "$arch" "$tag" "$TMPDIR_WORK"; then
         warn "Prebuilt archive unavailable for $tag ($os/$arch); falling back to source build."
-        install_from_source
+        install_from_source "$tag"
       fi
     else
       warn "No published release found; falling back to source build."
-      install_from_source
+      install_from_source "latest"
     fi
   fi
 
