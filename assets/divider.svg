@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 20" width="840" height="20" shape-rendering="crispEdges">
+  <rect width="840" height="20" fill="none"/>
+  <!-- Baseline rail -->
+  <rect x="20" y="8" width="800" height="4" fill="#1b3042"/>
+  <rect x="40" y="8" width="760" height="4" fill="#23485c"/>
+  <!-- Corner diamonds -->
+  <rect x="12" y="8" width="4" height="4" fill="#39d0d8"/>
+  <rect x="824" y="8" width="4" height="4" fill="#ffb454"/>
+  <!-- Center emblem -->
+  <rect x="404" y="4" width="32" height="12" fill="#0d1520"/>
+  <rect x="408" y="4" width="24" height="4" fill="#39d0d8"/>
+  <rect x="408" y="12" width="24" height="4" fill="#156b7a"/>
+  <rect x="416" y="8" width="8" height="4" fill="#ffb454"/>
+  <!-- Animated cyan download pulse -->
+  <g>
+    <rect x="40" y="8" width="28" height="4" fill="#198999"/>
+    <rect x="52" y="8" width="20" height="4" fill="#39d0d8"/>
+    <rect x="64" y="8" width="12" height="4" fill="#c8fcff"/>
+    <animateTransform attributeName="transform" type="translate" from="0 0" to="720 0" dur="3.6s" repeatCount="indefinite"/>
+  </g>
+  <!-- Animated amber upload pulse -->
+  <g>
+    <rect x="740" y="8" width="24" height="4" fill="#a85c14"/>
+    <rect x="740" y="8" width="16" height="4" fill="#ffb454"/>
+    <rect x="740" y="8" width="8" height="4" fill="#fff0c2"/>
+    <animateTransform attributeName="transform" type="translate" from="0 0" to="-700 0" dur="4.4s" repeatCount="indefinite"/>
+  </g>
+</svg>
