@@ -40,7 +40,7 @@ type menuItem struct {
 }
 
 type updateCheckMsg struct{ result update.Result }
-type menuTickMsg struct{}
+type menuTickMsg struct{ generation uint64 }
 
 type updateStatus int
 
@@ -63,10 +63,13 @@ type menuModel struct {
 	spinner spinner.Model
 	items   []menuItem
 
-	version      string
-	updateStatus updateStatus
-	updateRes    update.Result
-	chipHover    bool
+	version       string
+	updateStatus  updateStatus
+	updateRes     update.Result
+	chipHover     bool
+	checked       bool
+	generation    uint64
+	browserFailed bool
 
 	// Cached hitboxes from the last render so mouse interaction matches visual layout.
 	cardRects  []boxRect
@@ -130,7 +133,20 @@ func newMenuModel(theme apptheme.Theme, compact bool, version string) *menuModel
 }
 
 func (m *menuModel) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, m.tickCmd(), m.checkUpdateCmd())
+	return m.resume()
+}
+
+func (m *menuModel) resume() tea.Cmd {
+	m.generation++
+	return tea.Batch(m.spinner.Tick, m.tickCmd(), m.ensureUpdateCheck())
+}
+
+func (m *menuModel) ensureUpdateCheck() tea.Cmd {
+	if m.checked {
+		return nil
+	}
+	m.checked = true
+	return m.checkUpdateCmd()
 }
 
 func (m *menuModel) checkUpdateCmd() tea.Cmd {
@@ -143,7 +159,8 @@ func (m *menuModel) checkUpdateCmd() tea.Cmd {
 }
 
 func (m *menuModel) tickCmd() tea.Cmd {
-	return tea.Tick(menuTickInterval, func(time.Time) tea.Msg { return menuTickMsg{} })
+	gen := m.generation
+	return tea.Tick(menuTickInterval, func(time.Time) tea.Msg { return menuTickMsg{gen} })
 }
 
 func (m *menuModel) Update(msg tea.Msg) (tea.Cmd, bool) {
@@ -180,6 +197,9 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 		m.spinner, cmd = m.spinner.Update(msg)
 		return cmd, false
 	case menuTickMsg:
+		if msg.generation != m.generation {
+			return nil, false
+		}
 		m.phase += 0.025
 		if m.phase >= 1 {
 			m.phase -= 1
@@ -194,6 +214,10 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 		}
 		if m.updateRes.OpenURL == "" {
 			m.updateRes.OpenURL = update.RepoURL
+		}
+	case browserDone:
+		if msg.owner == m {
+			m.browserFailed = msg.err != nil
 		}
 	case tea.MouseMsg:
 		switch {
@@ -233,8 +257,7 @@ func (m *menuModel) openUpdateLink() tea.Cmd {
 		url = update.RepoURL
 	}
 	return func() tea.Msg {
-		_ = openURL(url)
-		return nil
+		return browserDone{m, openURL(url)}
 	}
 }
 
@@ -290,6 +313,18 @@ func (m *menuModel) View() string {
 	}
 	if h <= 0 {
 		h = 32
+	}
+	if w < 50 || h < 16 {
+		m.cardRects, m.updateRect = nil, boxRect{}
+		items := []string{"Riptide"}
+		for i, item := range m.items {
+			mark := "  "
+			if i == m.cursor {
+				mark = "> "
+			}
+			items = append(items, mark+item.hotkey+" "+item.title)
+		}
+		return apptheme.PaintScreen(m.theme, w, h, strings.Join(items, "\n"))
 	}
 
 	grid := m.isGrid()
@@ -525,7 +560,7 @@ func (m *menuModel) renderStatusStrip(targetW int) string {
 	case updateChecking:
 		statusPart = lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(m.spinner.View() + " checking updates")
 	case updateFailed:
-		statusPart = hyperlink(update.RepoURL, lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render("· offline · github"))
+		statusPart = hyperlink(update.RepoURL, lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render("· update check unavailable · github"))
 	default:
 		if m.updateRes.UpdateAvailable {
 			lbl := fmt.Sprintf("↑ %s available", displayVer(m.updateRes.Latest))
@@ -538,6 +573,9 @@ func (m *menuModel) renderStatusStrip(targetW int) string {
 			}
 			statusPart = hyperlink(url, st.Render(lbl))
 		}
+	}
+	if m.browserFailed {
+		statusPart = "Could not launch browser"
 	}
 
 	content := themeSwatch + sp + sep + sp + verTxt + sp + sep + sp + statusPart

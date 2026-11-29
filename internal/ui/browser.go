@@ -4,12 +4,21 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
+
+	"github.com/Foxemsx/riptide/internal/update"
 )
 
-// openURL opens a URL in the default browser (best-effort, non-blocking).
+func allowedLink(s string) bool { return update.IsProjectURL(s) || s == aboutBMCURL }
+
+type browserDone struct {
+	owner any
+	err   error
+}
+
+// Called in a Tea command, not on the UI thread.
 func openURL(url string) error {
-	if url == "" {
-		return fmt.Errorf("empty url")
+	if !allowedLink(url) {
+		return fmt.Errorf("invalid project link")
 	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -20,5 +29,5 @@ func openURL(url string) error {
 	default:
 		cmd = exec.Command("xdg-open", url)
 	}
-	return cmd.Start()
+	return cmd.Run()
 }

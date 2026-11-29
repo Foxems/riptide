@@ -1,11 +1,15 @@
 package ui
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/term"
 
 	"github.com/Foxemsx/riptide/internal/db"
 	apptheme "github.com/Foxemsx/riptide/internal/theme"
@@ -55,7 +59,10 @@ type App struct {
 	monitor  *monitorModel
 	settings *settingsModel
 
-	history []db.TestRun
+	history    []db.TestRun
+	historyErr error
+	writeBusy  bool // at most one asynchronous database mutation across all screens
+	writes     sync.WaitGroup
 }
 
 // NewApp creates the root Riptide model starting at the main menu.
@@ -87,24 +94,18 @@ func NewAppWithMode(t apptheme.Theme, compact bool, store *db.Store, version str
 		screen:      screenMenu,
 		menu:        newMenuModel(t, compact, version),
 	}
-	a.reloadHistory()
 	return a
 }
 
 func stdoutIsTTY() bool {
-	fi, err := os.Stdout.Stat()
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(os.Stdout.Fd())
 }
 
 func (a *App) Init() tea.Cmd {
-	menuCmd := a.menu.Init()
 	if a.startScreen != screenMenu {
-		return tea.Batch(menuCmd, a.enter(a.startScreen))
+		return a.enter(a.startScreen)
 	}
-	return menuCmd
+	return a.menu.Init()
 }
 
 func (a *App) reloadHistory() {
@@ -113,6 +114,7 @@ func (a *App) reloadHistory() {
 		return
 	}
 	runs, err := a.store.LatestRuns(historyLimit)
+	a.historyErr = err
 	if err != nil {
 		a.history = nil
 		return
@@ -125,11 +127,15 @@ func (a *App) enter(s screenID) tea.Cmd {
 
 	switch s {
 	case screenTest:
+		a.reloadHistory()
 		cs := newCardState(a.theme, a.compact)
 		a.test = newSpeedModel(cs, a.store)
 		a.test.width = a.width
 		a.test.height = a.height
 		a.test.history = a.history
+		if a.historyErr != nil {
+			a.test.setToast("History unavailable: " + a.historyErr.Error())
+		}
 		a.test.syncLayout()
 		a.screen = screenTest
 		return a.test.Start()
@@ -174,6 +180,19 @@ func (a *App) applyTheme(name string) {
 }
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if event, ok := msg.(sessionMsg); ok {
+		if !a.activeCard(event.owner) {
+			return a, nil
+		}
+		msg = event.msg
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			cmds := make([]tea.Cmd, 0, len(batch))
+			for _, cmd := range batch {
+				cmds = append(cmds, event.owner.scoped(cmd))
+			}
+			return a, tea.Batch(cmds...)
+		}
+	}
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.width = msg.Width
@@ -223,45 +242,65 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case menuSelectMsg:
+		if a.screen != screenMenu {
+			return a, nil
+		}
 		return a, a.enter(msg.screen)
 
 	case backToMenuMsg:
 		a.backToMenu()
-		return a, nil
+		return a, a.menu.resume()
 
 	case themeChangedMsg:
-		a.applyTheme(msg.name)
-		return a, nil
+		if a.screen != screenSettings || msg.owner != a.settings {
+			return a, nil
+		}
+		store := a.store
+		return a, a.write(writeDone{settings: msg.owner, theme: msg.name}, func() (int64, error) {
+			if store == nil {
+				return 0, fmt.Errorf("database unavailable")
+			}
+			return 0, store.SetSetting("theme", msg.name)
+		})
 
 	case dbResetMsg:
-		a.reloadHistory()
-		if a.test != nil {
-			a.test.history = a.history
-			a.test.loadAverages()
+		if a.screen != screenSettings || msg.owner != a.settings {
+			return a, nil
 		}
-		return a, nil
+		store := a.store
+		return a, a.write(writeDone{settings: msg.owner}, func() (int64, error) { return 0, store.Reset(false) })
 
 	case saveRunMsg:
-		if a.store != nil {
-			if msg.renameID > 0 {
-				if err := a.store.RenameRun(msg.renameID, msg.run.Name); err == nil {
-					a.reloadHistory()
-					if a.test != nil {
-						a.test.history = a.history
-						a.test.loadAverages()
-						a.test.setToast("Renamed · " + msg.run.Name)
-					}
-				}
-			} else if id, err := a.store.SaveTestRun(msg.run); err == nil {
-				a.reloadHistory()
-				if a.test != nil {
-					a.test.lastSavedID = id
-					a.test.history = a.history
-					a.test.loadAverages()
-					a.test.setToast("Saved · " + msg.run.Name)
-				}
-			}
+		if a.screen != screenTest || a.test == nil {
+			return a, nil
 		}
+		if !a.test.gotResult {
+			a.test.pendingName = msg.name
+			a.test.saving = false
+			a.test.setToast("Will save when the test completes")
+			return a, nil
+		}
+		if !a.test.validResult() {
+			a.test.saving = false
+			return a, nil
+		}
+		if msg.renameID != a.test.lastSavedID {
+			a.test.saving = false
+			a.test.setToast("The saved run changed; reopen the save prompt")
+			return a, nil
+		}
+		store := a.store
+		a.test.saving = true
+		run := a.test.completedRun(msg.name)
+		return a, a.write(writeDone{card: a.test.cardState, name: msg.name}, func() (int64, error) {
+			if msg.renameID > 0 {
+				return msg.renameID, store.RenameRun(msg.renameID, msg.name)
+			}
+			return store.SaveTestRun(run)
+		})
+	case writeDone:
+		a.writeBusy = false
+		a.finishWrite(msg)
 		return a, nil
 
 	case updateCheckMsg:
@@ -320,8 +359,79 @@ func (a *App) isTypingInput() bool {
 
 func (a *App) backToMenu() {
 	a.cancelActive()
-	a.reloadHistory()
 	a.screen = screenMenu
+}
+
+func (a *App) activeCard(c *cardState) bool {
+	return c != nil && c.ctx.Err() == nil && ((a.screen == screenTest && a.test != nil && a.test.cardState == c) ||
+		(a.screen == screenMonitor && a.monitor != nil && a.monitor.cardState == c))
+}
+
+type writeDone struct {
+	card        *cardState
+	settings    *settingsModel
+	theme, name string
+	id          int64
+	err         error
+}
+
+func (a *App) write(result writeDone, action func() (int64, error)) tea.Cmd {
+	if a.writeBusy {
+		result.err = fmt.Errorf("another database write is pending; retry")
+		a.finishWrite(result)
+		return nil
+	}
+	a.writeBusy = true
+	done := make(chan writeDone, 1)
+	a.writes.Add(1)
+	go func() {
+		defer a.writes.Done()
+		result.id, result.err = action()
+		done <- result
+	}()
+	return func() tea.Msg { return <-done }
+}
+func (a *App) finishWrite(r writeDone) {
+	if a.activeCard(r.card) && a.screen == screenTest {
+		m := a.test
+		m.saving = false
+		if r.err != nil {
+			if errors.Is(r.err, sql.ErrNoRows) {
+				m.lastSavedID = 0
+				m.autoSaved = false
+			}
+			m.setToast("Save failed: " + r.err.Error())
+			return
+		}
+		m.autoSaved, m.lastSavedID = true, r.id
+		if m.savePrompt.active {
+			// Completion while typing turns confirmation into a rename of
+			// this confirmed row, without replacing the user's input.
+			m.savePrompt.renameID = r.id
+		}
+		a.reloadHistory()
+		m.history = a.history
+		m.loadAverages()
+		if a.historyErr != nil {
+			m.setToast("Saved; history unavailable: " + a.historyErr.Error())
+		} else {
+			m.setToast("Saved · " + r.name)
+		}
+	}
+	if r.settings != nil && a.screen == screenSettings && a.settings == r.settings {
+		m := a.settings
+		m.flashOK = r.err == nil
+		switch {
+		case r.err != nil:
+			m.flash = "Database write failed: " + r.err.Error()
+		case r.theme != "":
+			a.applyTheme(r.theme)
+			m.flash = "Theme set to " + m.theme.Display
+		default:
+			m.flash = "Saved history cleared (theme kept)"
+			m.refreshStats()
+		}
+	}
 }
 
 func (a *App) cancelActive() {
@@ -354,6 +464,7 @@ func (a *App) View() string {
 // Close cancels background work and closes the SQLite handle.
 func (a *App) Close() {
 	a.cancelActive()
+	a.writes.Wait()
 	if a.store != nil {
 		_ = a.store.Close()
 	}

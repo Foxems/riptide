@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -18,7 +19,10 @@ import (
 
 const toastDuration = 3500 * time.Millisecond
 
-type copyDoneMsg struct{ text string }
+type copyDoneMsg struct {
+	text string
+	err  error
+}
 
 // speedModel drives the one-shot Speed Test screen.
 type speedModel struct {
@@ -33,6 +37,8 @@ type speedModel struct {
 	avg         db.Averages
 	savePrompt  savePromptModel
 	autoSaved   bool
+	saving      bool
+	pendingName string
 	lastSavedID int64
 
 	toastText  string
@@ -56,22 +62,24 @@ func (m *speedModel) loadAverages() {
 	}
 	if a, err := m.store.Averages("speed"); err == nil {
 		m.avg = a
+	} else {
+		m.avg = db.Averages{}
+		m.setToast("Averages unavailable: " + err.Error())
 	}
 }
 
 func (m *speedModel) setToast(msg string) {
-	m.toastText = msg
+	m.toastText = plainText(msg)
 	m.toastUntil = time.Now().Add(toastDuration)
 }
 
 func (m *speedModel) Start() tea.Cmd {
-	bridgeLaunch(m.ctx, m.progress, m.events, func() {
-		engine.Run(m.ctx, m.progress, engine.DefaultConnections, engine.DefaultDuration)
-	})
+	ctx, p := m.ctx, m.progress
 	return tea.Batch(
-		m.spinner.Tick,
+		func() tea.Msg { engine.Run(ctx, p, engine.DefaultConnections, engine.DefaultDuration); return nil },
+		m.scoped(m.spinner.Tick),
 		m.tickCmd(),
-		listenCmd(m.events),
+		m.listenCmd(),
 	)
 }
 
@@ -88,27 +96,32 @@ func (m *speedModel) reset() tea.Cmd {
 	m.result = engine.Result{}
 	m.gotResult = false
 	m.autoSaved = false
+	m.saving = false
+	m.pendingName = ""
 	m.lastSavedID = 0
 	m.toastText = ""
 	m.savePrompt = newSavePrompt(m.theme, "speed")
 	m.savePrompt.width, m.savePrompt.height = w, h
 	m.loadAverages()
 
-	bridgeLaunch(m.ctx, m.progress, m.events, func() {
-		engine.Run(m.ctx, m.progress, engine.DefaultConnections, engine.DefaultDuration)
-	})
-	return tea.Batch(
-		m.spinner.Tick,
-		m.tickCmd(),
-		listenCmd(m.events),
-	)
+	return m.Start()
 }
 
 func (m *speedModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 	if m.savePrompt.active {
-		cmd := m.savePrompt.Update(msg)
-		if cmd != nil || m.savePrompt.active {
-			return cmd, false
+		switch msg.(type) {
+		case tickMsg, phaseMsg, sampleMsg, resultMsg, errMsg, spinner.TickMsg, tea.WindowSizeMsg, copyDoneMsg:
+			// Keep subscriptions and rendering alive behind the modal.
+		default:
+			if k, ok := msg.(tea.KeyMsg); ok && k.Type == tea.KeyEnter {
+				// Keep the draft until the insertion has returned its row ID.
+				// Esc still dismisses immediately, even if the write failed.
+				if m.saving {
+					return nil, false
+				}
+				m.saving = true
+			}
+			return m.scoped(m.savePrompt.Update(msg)), false
 		}
 	}
 
@@ -121,10 +134,7 @@ func (m *speedModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 				return nil, false
 			case "m":
 				m.showHelp = false
-				if m.cancel != nil {
-					m.cancel()
-				}
-				return backToMenuCmd(), false
+				return m.scoped(backToMenuCmd()), false
 			case "q", "ctrl+c":
 				if m.cancel != nil {
 					m.cancel()
@@ -141,10 +151,7 @@ func (m *speedModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 			}
 			return tea.Quit, true
 		case "esc", "m":
-			if m.cancel != nil {
-				m.cancel()
-			}
-			return backToMenuCmd(), false
+			return m.scoped(backToMenuCmd()), false
 		case "?":
 			m.showHelp = !m.showHelp
 		case "r":
@@ -154,12 +161,20 @@ func (m *speedModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 		case "y":
 			return m.copyResultCmd(), false
 		case "s":
+			if m.saving {
+				m.setToast("Save pending")
+				return nil, false
+			}
+			if m.store == nil || (m.gotResult && !m.validResult()) {
+				m.setToast("Only successful tests can be saved to an available database")
+				return nil, false
+			}
 			dl, ul, pg := m.currentMetrics()
 			m.savePrompt.width = m.width
 			m.savePrompt.height = m.height
 			m.savePrompt.theme = m.theme
-			m.savePrompt.open(m.lastSavedID, dl, ul, pg, m.result.DownloadPeak, m.result.UploadPeak, m.serverName)
-			return textinput.Blink, false
+			m.savePrompt.open(m.lastSavedID, dl, ul, pg)
+			return m.scoped(textinput.Blink), false
 		}
 
 	case tea.WindowSizeMsg:
@@ -172,7 +187,7 @@ func (m *speedModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
-		return cmd, false
+		return m.scoped(cmd), false
 
 	case phaseMsg:
 		m.phase = msg.phase
@@ -185,7 +200,7 @@ func (m *speedModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 			m.phaseStart = time.Now()
 			m.phaseDur = engine.DefaultDuration
 		}
-		return listenCmd(m.events), false
+		return m.listenCmd(), false
 
 	case sampleMsg:
 		mbps := engine.BytesPerSecToMbps(msg.sample.Rate)
@@ -201,7 +216,7 @@ func (m *speedModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 				m.result.UploadPeak = mbps
 			}
 		}
-		return listenCmd(m.events), false
+		return m.listenCmd(), false
 
 	case tickMsg:
 		m.advance()
@@ -240,7 +255,11 @@ func (m *speedModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 		}
 
 	case copyDoneMsg:
-		m.setToast("Copied  " + msg.text)
+		if msg.err != nil {
+			m.setToast("Copy failed: " + msg.err.Error())
+		} else {
+			m.setToast("Copied  " + msg.text)
+		}
 	}
 	return nil, false
 }
@@ -252,16 +271,38 @@ func (m *speedModel) currentMetrics() (dl, ul, ping float64) {
 	return m.dlDisplay, m.ulDisplay, m.pingDisp
 }
 
+func (m *speedModel) validResult() bool {
+	if !m.gotResult || m.ctx.Err() != nil || m.err != nil || m.result.Err != nil {
+		return false
+	}
+	for _, v := range []float64{m.result.DownloadMbps, m.result.UploadMbps, m.result.PingMs} {
+		if !(v > 0) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	for _, v := range []float64{m.result.DownloadPeak, m.result.UploadPeak} {
+		if !(v >= 0) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *speedModel) autoSaveCmd() tea.Cmd {
-	if m.autoSaved || m.store == nil {
+	if m.saving || m.autoSaved || m.store == nil || !m.validResult() {
 		return nil
 	}
-	if m.result.DownloadMbps <= 0 && m.result.UploadMbps <= 0 {
-		return nil
+	m.saving = true
+	name := m.pendingName
+	if name == "" {
+		name = db.AutoName("speed", time.Now())
 	}
-	m.autoSaved = true
-	run := db.TestRun{
-		Name:         db.AutoName("speed", time.Now()),
+	return m.scoped(func() tea.Msg { return saveRunMsg{name: name} })
+}
+
+func (m *speedModel) completedRun(name string) db.TestRun {
+	return db.TestRun{
+		Name:         name,
 		Kind:         "speed",
 		DownloadMbps: m.result.DownloadMbps,
 		UploadMbps:   m.result.UploadMbps,
@@ -271,7 +312,6 @@ func (m *speedModel) autoSaveCmd() tea.Cmd {
 		Server:       m.serverName,
 		CreatedAt:    time.Now(),
 	}
-	return func() tea.Msg { return saveRunMsg{run: run} }
 }
 
 func (m *speedModel) copyResultCmd() tea.Cmd {
@@ -280,10 +320,9 @@ func (m *speedModel) copyResultCmd() tea.Cmd {
 		return nil
 	}
 	text := fmt.Sprintf("↓%.0f ↑%.0f %.0fms", dl, ul, ping)
-	return func() tea.Msg {
-		_ = clipboard.WriteAll(text)
-		return copyDoneMsg{text: text}
-	}
+	return m.scoped(func() tea.Msg {
+		return copyDoneMsg{text: text, err: clipboard.WriteAll(text)}
+	})
 }
 
 func (m *speedModel) advance() {
@@ -320,10 +359,23 @@ func (m *speedModel) View() string {
 		m.savePrompt.width = m.width
 		m.savePrompt.height = m.height
 		m.savePrompt.theme = m.theme
-		return m.savePrompt.View()
+		m.savePrompt.dl, m.savePrompt.ul, m.savePrompt.ping = m.currentMetrics()
+		return m.savePrompt.View(m.saving)
 	}
 	if m.showHelp {
 		return m.renderHelp()
+	}
+	if (m.width > 0 && m.width < 50) || (m.height > 0 && m.height < 20) {
+		status := m.phase.String()
+		if m.err != nil {
+			status = plainText(m.err.Error())
+		}
+		dl, ul, pg := m.currentMetrics()
+		details := fmt.Sprintf("↓ %.2f  ↑ %.2f Mbps\nping %.1f ms", dl, ul, pg)
+		if !m.gotResult {
+			details = fmt.Sprintf("↓ %.2f  ↑ %.2f Mbps", dl, ul)
+		}
+		return apptheme.PaintScreen(m.theme, m.width, m.height, "Speed Test · "+status+"\n"+details+"\n"+m.toastText+"\nesc menu · ? controls")
 	}
 
 	m.syncLayout()
@@ -335,6 +387,9 @@ func (m *speedModel) View() string {
 
 	// Top metadata line: server location on left, active unit chip on right.
 	srvLabel := "locating server…"
+	if m.phase >= engine.PhaseConnected || m.err != nil {
+		srvLabel = "server label unavailable"
+	}
 	if m.serverName != "" {
 		srvLabel = "◉ " + m.serverName
 	}
@@ -364,7 +419,7 @@ func (m *speedModel) View() string {
 
 	if m.toastText != "" {
 		body.WriteString("\n")
-		toast := lipgloss.NewStyle().Foreground(m.theme.Highlight).Background(bg).Bold(true).Render("✓ " + m.toastText)
+		toast := lipgloss.NewStyle().Foreground(m.theme.Highlight).Background(bg).Bold(true).Render(m.toastText)
 		body.WriteString(center(toast, innerW))
 	}
 
@@ -391,7 +446,7 @@ func (m *speedModel) View() string {
 	if m.avg.Count > 0 {
 		qDl, qUl, qPing = m.avg.DownloadMbps, m.avg.UploadMbps, m.avg.PingMs
 		hasQ = true
-	} else if m.gotResult {
+	} else if m.validResult() {
 		qDl, qUl, qPing = m.result.DownloadMbps, m.result.UploadMbps, m.result.PingMs
 		hasQ = qDl > 0 || qUl > 0 || qPing > 0
 	}
@@ -446,7 +501,7 @@ func (m *speedModel) summaryStrip(innerW int) string {
 			Render(txt)
 	}
 
-	if m.err != nil && m.result.DownloadMbps <= 0 && m.result.UploadMbps <= 0 {
+	if m.err != nil {
 		txt := lipgloss.NewStyle().Foreground(m.theme.DangerColor()).Background(bg).Bold(true).Render(truncate(m.err.Error(), innerW-2))
 		return lipgloss.NewStyle().Background(bg).Width(innerW).Align(lipgloss.Center).Render(txt)
 	}

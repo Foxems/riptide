@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -173,7 +174,7 @@ func renderKeyBar(t apptheme.Theme, items ...keyHint) string {
 }
 
 func displayVer(v string) string {
-	v = strings.TrimSpace(v)
+	v = strings.TrimSpace(plainText(v))
 	if v == "" {
 		return "dev"
 	}
@@ -185,7 +186,7 @@ func displayVer(v string) string {
 
 // hyperlink wraps text in an OSC 8 clickable terminal link.
 func hyperlink(url, text string) string {
-	if url == "" {
+	if !allowedLink(url) {
 		return text
 	}
 	return "\x1b]8;;" + url + "\x1b\\" + text + "\x1b]8;;\x1b\\"
@@ -210,6 +211,7 @@ func center(s string, w int) string {
 }
 
 func truncate(s string, w int) string {
+	s = plainText(s)
 	if w <= 1 {
 		return ""
 	}
@@ -225,6 +227,21 @@ func truncate(s string, w int) string {
 		r = r[:len(r)-1]
 	}
 	return "…"
+}
+
+// Network, process, filesystem and persisted labels are data, not terminal
+// markup. Bound before width calculations (including for legacy databases).
+func plainText(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= 512 {
+			break
+		}
+		if unicode.IsPrint(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func padRight(s string, w int) string {

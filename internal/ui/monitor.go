@@ -19,12 +19,10 @@ const (
 	appsSideMinWidth = 114
 	monitorSampleInt = 100 * time.Millisecond
 	appsPollEvery    = 1500 * time.Millisecond
-	pingPollEvery    = 15 * time.Second
 )
 
 type appsSnapMsg struct{ procs map[string]int }
 type appsPollTickMsg struct{}
-type pingPollTickMsg struct{}
 
 type appUse struct {
 	name      string
@@ -45,11 +43,15 @@ type monitorModel struct {
 	totalRx uint64
 	totalTx uint64
 
-	pingDone bool
+	pingDone    bool
+	pinging     bool
+	unavailable bool
+	sampled     bool
 
-	apps        map[string]*appUse
-	showApps    bool
-	appsLoading bool
+	apps          map[string]*appUse
+	showApps      bool
+	appsLoading   bool
+	appsScheduled bool
 }
 
 func newMonitorModel(cs *cardState) *monitorModel {
@@ -61,15 +63,18 @@ func newMonitorModel(cs *cardState) *monitorModel {
 }
 
 func (m *monitorModel) Start() tea.Cmd {
-	bridgeLaunch(m.ctx, m.progress, m.events, func() {
-		engine.RunMonitor(m.ctx, m.progress, monitorSampleInt)
-	})
-	return tea.Batch(
-		m.spinner.Tick,
+	ctx, p := m.ctx, m.progress
+	cmds := []tea.Cmd{
+		func() tea.Msg { engine.RunMonitor(ctx, p, monitorSampleInt); return nil },
+		m.scoped(m.spinner.Tick),
 		m.tickCmd(),
-		listenCmd(m.events),
-		m.probePingCmd(),
-	)
+		m.listenCmd(),
+	}
+	if m.showApps {
+		m.appsLoading = true
+		cmds = append(cmds, m.fetchAppsCmd())
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *monitorModel) reset() tea.Cmd {
@@ -87,28 +92,18 @@ func (m *monitorModel) reset() tea.Cmd {
 	m.totalRx = 0
 	m.totalTx = 0
 	m.pingDone = false
+	m.pinging, m.appsScheduled, m.appsLoading, m.unavailable = false, false, false, false
+	m.sampled = false
 	m.paused = false
 	m.showApps = showApps
 	m.apps = map[string]*appUse{}
 
-	bridgeLaunch(m.ctx, m.progress, m.events, func() {
-		engine.RunMonitor(m.ctx, m.progress, monitorSampleInt)
-	})
-	cmds := []tea.Cmd{
-		m.spinner.Tick,
-		m.tickCmd(),
-		listenCmd(m.events),
-		m.probePingCmd(),
-	}
-	if m.showApps {
-		cmds = append(cmds, m.fetchAppsCmd())
-	}
-	return tea.Batch(cmds...)
+	return m.Start()
 }
 
 func (m *monitorModel) probePingCmd() tea.Cmd {
 	ctx := m.ctx
-	return func() tea.Msg {
+	return m.scoped(func() tea.Msg {
 		pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 		ms, err := engine.ProbeLatency(pctx)
@@ -116,24 +111,21 @@ func (m *monitorModel) probePingCmd() tea.Cmd {
 			return pingMsg{ms: -1}
 		}
 		return pingMsg{ms: ms}
-	}
-}
-
-func (m *monitorModel) schedulePingCmd() tea.Cmd {
-	return tea.Tick(pingPollEvery, func(time.Time) tea.Msg { return pingPollTickMsg{} })
+	})
 }
 
 func (m *monitorModel) fetchAppsCmd() tea.Cmd {
 	ctx := m.ctx
-	return func() tea.Msg {
+	return m.scoped(func() tea.Msg {
 		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		return appsSnapMsg{procs: engine.ActiveProcsContext(pctx)}
-	}
+	})
 }
 
 func (m *monitorModel) scheduleAppsCmd() tea.Cmd {
-	return tea.Tick(appsPollEvery, func(time.Time) tea.Msg { return appsPollTickMsg{} })
+	m.appsScheduled = true
+	return m.scoped(tea.Tick(appsPollEvery, func(time.Time) tea.Msg { return appsPollTickMsg{} }))
 }
 
 func (m *monitorModel) Update(msg tea.Msg) (tea.Cmd, bool) {
@@ -146,10 +138,7 @@ func (m *monitorModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 				return nil, false
 			case "m":
 				m.showHelp = false
-				if m.cancel != nil {
-					m.cancel()
-				}
-				return backToMenuCmd(), false
+				return m.scoped(backToMenuCmd()), false
 			case "q", "ctrl+c":
 				if m.cancel != nil {
 					m.cancel()
@@ -166,10 +155,7 @@ func (m *monitorModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 			}
 			return tea.Quit, true
 		case "esc", "m":
-			if m.cancel != nil {
-				m.cancel()
-			}
-			return backToMenuCmd(), false
+			return m.scoped(backToMenuCmd()), false
 		case "?":
 			m.showHelp = !m.showHelp
 		case "r":
@@ -178,9 +164,18 @@ func (m *monitorModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 			m.unit = (m.unit + 1) % 4
 		case "p":
 			m.paused = !m.paused
+		case "l":
+			if !m.pinging {
+				m.pinging = true
+				return m.probePingCmd(), false
+			}
 		case "a":
 			m.showApps = !m.showApps
-			if m.showApps && !m.appsLoading {
+			if !m.showApps {
+				m.apps = map[string]*appUse{}
+				return nil, false
+			}
+			if m.showApps && !m.appsLoading && !m.appsScheduled {
 				m.appsLoading = true
 				return m.fetchAppsCmd(), false
 			}
@@ -194,7 +189,7 @@ func (m *monitorModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
-		return cmd, false
+		return m.scoped(cmd), false
 
 	case phaseMsg:
 		m.phase = msg.phase
@@ -204,12 +199,12 @@ func (m *monitorModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 			}
 			m.phase = engine.PhaseUpload
 		}
-		return listenCmd(m.events), false
+		return m.listenCmd(), false
 
 	case sampleMsg:
-		if name := m.progress.GetServerName(); name != "" {
-			m.serverName = name
-		}
+		m.sampled = true
+		m.unavailable = msg.sample.Unavailable
+		m.serverName = m.progress.GetServerName()
 		if !m.paused {
 			mbps := engine.BytesPerSecToMbps(msg.sample.Rate)
 			switch msg.sample.Phase {
@@ -227,29 +222,22 @@ func (m *monitorModel) Update(msg tea.Msg) (tea.Cmd, bool) {
 				}
 			}
 		}
-		return listenCmd(m.events), false
+		return m.listenCmd(), false
 
 	case pingMsg:
-		if msg.ms >= 0 {
-			m.pingDisp = msg.ms
-			m.pingDone = true
-		}
-		return m.schedulePingCmd(), false
-
-	case pingPollTickMsg:
-		if !m.paused {
-			return m.probePingCmd(), false
-		}
-		return m.schedulePingCmd(), false
+		m.pinging = false
+		m.pingDone = msg.ms >= 0
+		m.pingDisp = msg.ms
 
 	case appsSnapMsg:
 		m.appsLoading = false
-		m.mergeApps(msg.procs)
 		if m.showApps {
+			m.mergeApps(msg.procs)
 			return m.scheduleAppsCmd(), false
 		}
 
 	case appsPollTickMsg:
+		m.appsScheduled = false
 		if m.showApps && !m.paused && !m.appsLoading {
 			m.appsLoading = true
 			return m.fetchAppsCmd(), false
@@ -293,6 +281,9 @@ func (m *monitorModel) mergeApps(live map[string]int) {
 	for _, a := range m.apps {
 		if _, ok := live[a.name]; !ok {
 			a.active = false
+			if now.Sub(a.lastSeen) > time.Minute {
+				delete(m.apps, a.name)
+			}
 		}
 	}
 }
@@ -300,6 +291,16 @@ func (m *monitorModel) mergeApps(live map[string]int) {
 func (m *monitorModel) View() string {
 	if m.showHelp {
 		return m.renderHelp()
+	}
+	if (m.width > 0 && m.width < 50) || (m.height > 0 && m.height < 20) {
+		label := "Waiting for interface counters"
+		if m.sampled && !m.unavailable {
+			label = fmt.Sprintf("↓ %.2f  ↑ %.2f Mbps", m.dlDisplay, m.ulDisplay)
+		}
+		if m.unavailable {
+			label = "Interface counters unavailable"
+		}
+		return apptheme.PaintScreen(m.theme, m.width, m.height, "Bandwidth Monitor\n"+plainText(m.serverName)+"\n"+label+"\nesc menu · ? controls")
 	}
 
 	m.syncLayout()
@@ -311,7 +312,11 @@ func (m *monitorModel) View() string {
 
 	// Top bar: LIVE/PAUSED pill, active adapters, and active unit badge.
 	var statePill string
-	if m.paused {
+	if !m.sampled {
+		statePill = subtleChip(m.theme.Surface(), m.theme.Muted, "WAITING")
+	} else if m.unavailable {
+		statePill = subtleChip(m.theme.Surface(), m.theme.Muted, "NO DATA")
+	} else if m.paused {
 		statePill = subtleChip(m.theme.Surface(), m.theme.Muted, "Ⅱ PAUSED")
 	} else {
 		statePill = chip(m.theme.AccentHL, m.theme.InkColor(), "● LIVE")
@@ -329,17 +334,21 @@ func (m *monitorModel) View() string {
 	body.WriteString(statePill + sp + ifaceText + lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", padR)) + unitPill)
 	body.WriteString("\n\n")
 
-	body.WriteString(m.metricBlock(
-		"↓ download", m.theme.Download, m.dlDisplay, m.dlGraph, m.dlPeak, engine.PhaseDownload,
-	))
-	body.WriteString("\n\n")
+	if m.unavailable {
+		body.WriteString("No readable interface counters.")
+	} else {
+		body.WriteString(m.metricBlock(
+			"↓ download", m.theme.Download, m.dlDisplay, m.dlGraph, m.dlPeak, engine.PhaseDownload,
+		))
+		body.WriteString("\n\n")
 
-	body.WriteString(m.metricBlock(
-		"↑ upload", m.theme.Upload, m.ulDisplay, m.ulGraph, m.ulPeak, engine.PhaseUpload,
-	))
-	body.WriteString("\n\n")
+		body.WriteString(m.metricBlock(
+			"↑ upload", m.theme.Upload, m.ulDisplay, m.ulGraph, m.ulPeak, engine.PhaseUpload,
+		))
+		body.WriteString("\n\n")
 
-	body.WriteString(m.statsStrip(innerW))
+		body.WriteString(m.statsStrip(innerW))
+	}
 
 	card := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -436,6 +445,7 @@ func (m *monitorModel) renderHelp() string {
 		{keys: "?", action: "close this help"},
 		{keys: "q", action: "quit riptide"},
 		{keys: "p", action: "pause or resume live monitoring"},
+		{keys: "l", action: "TCP probe to 1.1.1.1 or 8.8.8.8"},
 		{keys: "a", action: "toggle active network apps panel"},
 		{keys: "r", action: "reset session counters & peaks"},
 		{keys: "c", action: "cycle units (Mbps · KB/s · MB/s · GB/s)"},

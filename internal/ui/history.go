@@ -343,19 +343,18 @@ func gradeActivity(t apptheme.Theme, dl, ul, ping float64, kind string) (string,
 // saveRunMsg requests saving a new run (or renaming an existing one when renameID > 0).
 type saveRunMsg struct {
 	renameID int64
-	run      db.TestRun
+	name     string
 }
 
 type savePromptModel struct {
-	theme                        apptheme.Theme
-	width                        int
-	height                       int
-	input                        textinput.Model
-	kind                         string
-	renameID                     int64
-	dl, ul, ping, dlPeak, ulPeak float64
-	server                       string
-	active                       bool
+	theme        apptheme.Theme
+	width        int
+	height       int
+	input        textinput.Model
+	kind         string
+	renameID     int64
+	dl, ul, ping float64
+	active       bool
 }
 
 func newSavePrompt(theme apptheme.Theme, kind string) savePromptModel {
@@ -376,11 +375,9 @@ func (s *savePromptModel) styleInput() {
 	s.input.Cursor.TextStyle = lipgloss.NewStyle().Foreground(s.theme.Foreground).Background(bg)
 }
 
-func (s *savePromptModel) open(renameID int64, dl, ul, ping, dlPeak, ulPeak float64, server string) {
+func (s *savePromptModel) open(renameID int64, dl, ul, ping float64) {
 	s.renameID = renameID
 	s.dl, s.ul, s.ping = dl, ul, ping
-	s.dlPeak, s.ulPeak = dlPeak, ulPeak
-	s.server = server
 	s.styleInput()
 	s.input.SetValue(db.AutoName(s.kind, time.Now()))
 	s.input.CursorEnd()
@@ -407,20 +404,9 @@ func (s *savePromptModel) Update(msg tea.Msg) tea.Cmd {
 			if name == "" {
 				name = db.AutoName(s.kind, time.Now())
 			}
-			run := db.TestRun{
-				Name:         name,
-				Kind:         s.kind,
-				DownloadMbps: s.dl,
-				UploadMbps:   s.ul,
-				PingMs:       s.ping,
-				DownloadPeak: s.dlPeak,
-				UploadPeak:   s.ulPeak,
-				Server:       s.server,
-				CreatedAt:    time.Now(),
-			}
 			id := s.renameID
 			s.close()
-			return func() tea.Msg { return saveRunMsg{renameID: id, run: run} }
+			return func() tea.Msg { return saveRunMsg{renameID: id, name: name} }
 		}
 	}
 	var cmd tea.Cmd
@@ -428,7 +414,7 @@ func (s *savePromptModel) Update(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
-func (s *savePromptModel) View() string {
+func (s *savePromptModel) View(saving bool) string {
 	if !s.active {
 		return ""
 	}
@@ -450,6 +436,10 @@ func (s *savePromptModel) View() string {
 	if s.renameID > 0 {
 		heading = "Rename test run"
 	}
+	controls := "enter confirm  ·  esc cancel"
+	if saving {
+		controls = "Saving result…  ·  esc cancel naming"
+	}
 
 	s.input.Width = innerW - 4
 	inputView := lipgloss.NewStyle().Background(bg).Render(s.input.View())
@@ -468,7 +458,7 @@ func (s *savePromptModel) View() string {
 		fillLine(innerW, bg, ""),
 		inputLine,
 		fillLine(innerW, bg, ""),
-		fillLine(innerW, bg, fg(s.theme.Muted, false).Render("enter confirm  ·  esc cancel")),
+		fillLine(innerW, bg, fg(s.theme.Muted, false).Render(controls)),
 	}
 
 	panel := lipgloss.NewStyle().

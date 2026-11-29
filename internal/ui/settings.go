@@ -23,12 +23,15 @@ const (
 )
 
 const (
-	aboutGitHubURL = "https://github.com/Foxemsx/riptide"
+	aboutGitHubURL = "https://github.com/Foxems/riptide"
 	aboutBMCURL    = "https://buymeacoffee.com/foxemsx"
 )
 
-type themeChangedMsg struct{ name string }
-type dbResetMsg struct{}
+type themeChangedMsg struct {
+	owner *settingsModel
+	name  string
+}
+type dbResetMsg struct{ owner *settingsModel }
 
 type settingsModel struct {
 	theme   apptheme.Theme
@@ -98,8 +101,15 @@ func (m *settingsModel) refreshStats() {
 		return
 	}
 	m.dbPath = m.store.Path()
-	m.runCount, _ = m.store.CountRuns()
-	m.avg, _ = m.store.Averages("speed")
+	var err error
+	m.runCount, err = m.store.CountRuns()
+	if err == nil {
+		m.avg, err = m.store.Averages("speed")
+	}
+	if err != nil {
+		m.flash = "Database statistics unavailable: " + err.Error()
+		m.flashOK = false
+	}
 }
 
 func (m *settingsModel) styleSearch() {
@@ -253,6 +263,12 @@ func containsInt(s []int, v int) bool {
 
 func (m *settingsModel) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
+	case browserDone:
+		if msg.owner == m && msg.err != nil {
+			m.flash = "Could not launch browser"
+			m.flashOK = false
+		}
+		return nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -406,15 +422,7 @@ func (m *settingsModel) doReset() tea.Cmd {
 		m.flashOK = false
 		return nil
 	}
-	if err := m.store.Reset(false); err != nil {
-		m.flash = "Reset failed: " + err.Error()
-		m.flashOK = false
-		return nil
-	}
-	m.refreshStats()
-	m.flash = "Saved test history cleared (theme kept)"
-	m.flashOK = true
-	return func() tea.Msg { return dbResetMsg{} }
+	return func() tea.Msg { return dbResetMsg{m} }
 }
 
 func (m *settingsModel) applyThemeCmd() tea.Cmd {
@@ -429,13 +437,7 @@ func (m *settingsModel) applyThemeCmd() tea.Cmd {
 		m.themeIdx = 0
 	}
 	name := m.themeNames[m.themeIdx]
-	if m.store != nil {
-		_ = m.store.SetSetting("theme", name)
-	}
-	t := apptheme.Get(name)
-	m.flash = "Theme set to " + t.Display
-	m.flashOK = true
-	return func() tea.Msg { return themeChangedMsg{name: name} }
+	return func() tea.Msg { return themeChangedMsg{owner: m, name: name} }
 }
 
 func (m *settingsModel) moveTheme(delta int) {
@@ -551,14 +553,28 @@ func (m *settingsModel) themeMaxShow() int {
 }
 
 func (m *settingsModel) View() string {
+	if (m.width > 0 && m.width < 55) || (m.height > 0 && m.height < 16) {
+		label := "Settings · " + m.theme.Display
+		if m.confirmReset {
+			label = "Clear saved history? y / n"
+		} else if m.flash != "" {
+			label = plainText(m.flash)
+		}
+		return apptheme.PaintScreen(m.theme, m.width, m.height, label+"\nEnlarge for all controls · esc menu")
+	}
 	if m.confirmReset {
 		return m.viewConfirm()
 	}
 	m.styleSearch()
 
 	cardW := m.cardWidth()
-	w := max(m.width, 80)
-	h := max(m.height, 26)
+	w, h := m.width, m.height
+	if w <= 0 {
+		w = 80
+	}
+	if h <= 0 {
+		h = 26
+	}
 
 	header := renderCompactBar(m.theme, "Settings", "Customize themes, data & info")
 	search := m.viewSearch(cardW)
@@ -573,7 +589,7 @@ func (m *settingsModel) View() string {
 			col = m.theme.Highlight
 			prefix = "✓ "
 		}
-		parts = append(parts, lipgloss.NewStyle().Foreground(col).Background(m.theme.AppBg).Bold(true).Render(prefix+m.flash))
+		parts = append(parts, lipgloss.NewStyle().Foreground(col).Background(m.theme.AppBg).Bold(true).Render(prefix+plainText(m.flash)))
 	}
 	if panel != "" {
 		parts = append(parts, panel)
@@ -966,12 +982,15 @@ func (m *settingsModel) viewUninstall(w int) string {
 		fillLine(innerW, bg, chip(m.theme.AccentHL, ink, "Uninstall")),
 		fillLine(innerW, bg, fg(m.theme.Border, false).Render(strings.Repeat("─", innerW))),
 		fillLine(innerW, bg, fg(m.theme.Foreground, true).Render("Linux / macOS")),
-		fillLine(innerW, bg, fg(m.theme.Download, true).Render("  curl -fsSL https://raw.githubusercontent.com/Foxemsx/riptide/main/uninstall.sh | sh")),
+		fillLine(innerW, bg, fg(m.theme.Download, true).Render("  sh uninstall.sh [--dir DIR] [--purge]")),
 		fillLine(innerW, bg, ""),
 		fillLine(innerW, bg, fg(m.theme.Foreground, true).Render("Windows (PowerShell)")),
-		fillLine(innerW, bg, fg(m.theme.Download, true).Render("  irm https://raw.githubusercontent.com/Foxemsx/riptide/main/uninstall.ps1 | iex")),
+		fillLine(innerW, bg, fg(m.theme.Download, true).Render(`  .\uninstall.ps1 [-InstallDir DIR] [-Purge]`)),
 		fillLine(innerW, bg, ""),
-		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Pass --purge (or -Purge) to also remove config and riptide.db.")),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Download scripts from github.com/Foxems/riptide; run locally.")),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Go: check go env GOBIN; else bin under the first go env GOPATH entry.")),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Manual: remove your exact binary. Packages: use the package manager.")),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Purge removes only riptide.db and its SQLite sidecars.")),
 	}
 
 	return lipgloss.NewStyle().
@@ -1043,8 +1062,7 @@ func (m *settingsModel) openAboutCmd(slot int) tea.Cmd {
 		url = aboutGitHubURL
 	}
 	return func() tea.Msg {
-		_ = openURL(url)
-		return nil
+		return browserDone{m, openURL(url)}
 	}
 }
 

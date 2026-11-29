@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/term"
 
 	"github.com/Foxemsx/riptide/internal/db"
 	"github.com/Foxemsx/riptide/internal/theme"
@@ -17,7 +18,9 @@ import (
 
 var version = "dev"
 
-func main() {
+func main() { os.Exit(run()) }
+
+func run() int {
 	ver := resolveVersion(version)
 
 	var (
@@ -43,22 +46,30 @@ func main() {
 
 	if *versionFlag || *versionLong {
 		fmt.Printf("riptide %s\n", ver)
-		return
+		return 0
 	}
 
 	if *listThemesFlag {
 		for _, t := range theme.All {
 			fmt.Printf("%-12s %s\n", t.Name, t.Tagline)
 		}
-		return
+		return 0
 	}
 
 	mode, err := ui.ParseMode(*modeFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "riptide: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 
+	if !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
+		fmt.Fprintln(os.Stderr, "riptide: interactive input and output terminals required (see --help)")
+		return 2
+	}
+	if *themeFlag != "" && !isKnownTheme(*themeFlag) {
+		fmt.Fprintf(os.Stderr, "riptide: unknown theme %q (see --list-themes)\n", *themeFlag)
+		return 2
+	}
 	store, err := db.Open()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "riptide: database unavailable (%v); continuing without history\n", err)
@@ -67,19 +78,19 @@ func main() {
 
 	themeName := "default"
 	if store != nil {
-		themeName = store.GetSetting("theme", "default")
+		themeName, err = store.LookupSetting("theme", "default")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "riptide: could not read saved theme: %v\n", err)
+		}
 	}
 	if *themeFlag != "" {
-		if !isKnownTheme(*themeFlag) {
-			fmt.Fprintf(os.Stderr, "riptide: unknown theme %q (run --list-themes to see options)\n", *themeFlag)
-			if store != nil {
-				_ = store.Close()
-			}
-			os.Exit(2)
-		}
 		themeName = strings.ToLower(strings.TrimSpace(*themeFlag))
 		if store != nil {
-			_ = store.SetSetting("theme", themeName)
+			if err := store.SetSetting("theme", themeName); err != nil {
+				fmt.Fprintf(os.Stderr, "riptide: could not save theme: %v\n", err)
+				_ = store.Close()
+				return 1
+			}
 		}
 	}
 	t := theme.Get(themeName)
@@ -97,8 +108,9 @@ func main() {
 	p := tea.NewProgram(app, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "riptide: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func resolveVersion(ldflagsVersion string) string {
@@ -150,9 +162,5 @@ func isKnownTheme(name string) bool {
 }
 
 func isTerminal(f *os.File) bool {
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(f.Fd())
 }

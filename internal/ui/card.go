@@ -46,7 +46,6 @@ type cardState struct {
 	progress *engine.Progress
 	ctx      context.Context
 	cancel   context.CancelFunc
-	events   chan tea.Msg
 	spinner  spinner.Model
 	width    int
 	height   int
@@ -86,7 +85,6 @@ func newCardState(theme apptheme.Theme, compact bool) *cardState {
 		progress: engine.NewProgress(),
 		ctx:      ctx,
 		cancel:   cancel,
-		events:   make(chan tea.Msg, 64),
 		spinner:  s,
 		phase:    engine.PhaseInit,
 		dlGraph:  newGraph(40, graphHeight, theme.GraphDownBottom, theme.GraphDownTop, theme.AppBg),
@@ -105,56 +103,43 @@ func (c *cardState) setTheme(t apptheme.Theme) {
 	}
 }
 
-func bridgeLaunch(ctx context.Context, p *engine.Progress, events chan tea.Msg, run func()) {
-	go run()
-	go runBridge(ctx, p, events)
+// Each card allocation is a unique session. Commands only capture immutable
+// inputs; the UI thread checks the owner before applying OR rearming a result.
+type sessionMsg struct {
+	owner *cardState
+	msg   tea.Msg
 }
 
-func runBridge(ctx context.Context, p *engine.Progress, events chan tea.Msg) {
-	defer close(events)
-	for {
-		select {
-		case <-ctx.Done():
-			select {
-			case r, ok := <-p.Result:
-				if ok {
-					events <- resultMsg{r}
-				}
-			case <-time.After(600 * time.Millisecond):
-			}
-			return
-		case ph, ok := <-p.Phases:
-			if !ok {
-				return
-			}
-			events <- phaseMsg{ph}
-		case s, ok := <-p.Samples:
-			if !ok {
-				return
-			}
-			events <- sampleMsg{s}
-		case r, ok := <-p.Result:
-			if !ok {
-				return
-			}
-			events <- resultMsg{r}
-			return
-		}
+func (c *cardState) scoped(cmd tea.Cmd) tea.Cmd {
+	if cmd == nil {
+		return nil
 	}
-}
-
-func listenCmd(events chan tea.Msg) tea.Cmd {
 	return func() tea.Msg {
-		msg, ok := <-events
-		if !ok {
+		if c.ctx.Err() != nil {
 			return nil
 		}
-		return msg
+		return sessionMsg{c, cmd()}
 	}
+}
+
+func (c *cardState) listenCmd() tea.Cmd {
+	p, ctx := c.progress, c.ctx
+	return c.scoped(func() tea.Msg {
+		select {
+		case <-ctx.Done():
+			return nil
+		case ph := <-p.Phases:
+			return phaseMsg{ph}
+		case s := <-p.Samples:
+			return sampleMsg{s}
+		case r := <-p.Result:
+			return resultMsg{r}
+		}
+	})
 }
 
 func (c *cardState) tickCmd() tea.Cmd {
-	return tea.Tick(tickInterval, func(time.Time) tea.Msg { return tickMsg{} })
+	return c.scoped(tea.Tick(tickInterval, func(time.Time) tea.Msg { return tickMsg{} }))
 }
 
 func (c *cardState) cardWidthFor() int {
