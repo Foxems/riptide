@@ -68,18 +68,18 @@ sh "$FIX/truncated" --version v2.3.4 --dir "$root/custom bin"
 sed '$s/.$//' "$repo/install.sh" > "$FIX/truncated"
 if sh "$FIX/truncated" --version v2.3.4 --dir "$root/custom bin"; then fail "partial invocation accepted"; fi
 [ ! -e "$cfg" ] && [ ! -e "$root/custom bin" ] || fail "truncated installer had side effects"
-if SUM_STATUS=404 install_fixture; then fail "missing manifest accepted"; fi
+if (SUM_STATUS=404; export SUM_STATUS; install_fixture); then fail "missing manifest accepted"; fi
 cat "$FIX/good" "$FIX/good" > "$FIX/checksums.txt"
 if install_fixture; then fail "duplicate digest accepted"; fi
 echo 'invalid  riptide-linux-amd64.tar.gz' > "$FIX/checksums.txt"
 if install_fixture; then fail "malformed digest accepted"; fi
 [ ! -e "$dest" ] || fail "installed before verifying"
-if ARCHIVE_STATUS=503 install_fixture; then fail "503 reported success"; fi
+if (ARCHIVE_STATUS=503; export ARCHIVE_STATUS; install_fixture); then fail "503 reported success"; fi
 [ ! -e "$FIX/go-calls" ] || fail "source fallback on server or checksum error"
-if ARCHIVE_STATUS=404 install_fixture; then fail "failed pinned source install succeeded"; fi
+if (ARCHIVE_STATUS=404; export ARCHIVE_STATUS; install_fixture); then fail "failed pinned source install succeeded"; fi
 [ "$(cat "$FIX/go-calls")" = 'install github.com/Foxemsx/riptide/cmd/riptide@v2.3.4' ] || fail "mutable fallback"
 cp "$FIX/good" "$FIX/checksums.txt"
-if FAIL_MOVE=1 install_fixture; then fail "ignored publication failure"; fi
+if (FAIL_MOVE=1; export FAIL_MOVE; install_fixture); then fail "ignored publication failure"; fi
 [ ! -e "$dest" ] || fail "published despite failed move"
 install_fixture
 cmp "$dest" "$FIX/riptide-linux-amd64/riptide"
@@ -88,14 +88,14 @@ cp "$dest" "$FIX/original"
 echo 'second fixture build' > "$FIX/riptide-linux-amd64/riptide"
 package_fixture
 cp "$FIX/good" "$FIX/checksums.txt"
-if FAIL_BINARY=1 install_fixture; then fail "ignored binary publication failure"; fi
+if (FAIL_BINARY=1; export FAIL_BINARY; install_fixture); then fail "ignored binary publication failure"; fi
 cmp "$dest" "$FIX/original"
 [ "$(wc -l < "$cfg/install.receipt")" -eq 4 ] || fail "missing recovery state"
 echo 'user replacement' > "$dest"
 if install_fixture; then fail "overwrote replacement during recovery"; fi
 [ "$(cat "$dest")" = 'user replacement' ] || fail "replacement changed"
 cp "$FIX/original" "$dest"
-if FAIL_FINAL=1 install_fixture; then fail "ignored receipt commit failure"; fi
+if (FAIL_FINAL=1; export FAIL_FINAL; install_fixture); then fail "ignored receipt commit failure"; fi
 cmp "$dest" "$FIX/riptide-linux-amd64/riptide"
 [ "$(wc -l < "$cfg/install.receipt")" -eq 4 ] || fail "lost recovery state"
 install_fixture
