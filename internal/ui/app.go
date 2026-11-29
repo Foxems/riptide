@@ -22,7 +22,7 @@ type App struct {
 
 	screen   screenID
 	menu     *menuModel
-	test     *model
+	test     *speedModel
 	monitor  *monitorModel
 	settings *settingsModel
 
@@ -76,7 +76,7 @@ func (a *App) enter(s screenID) tea.Cmd {
 	switch s {
 	case screenTest:
 		cs := newCardState(a.theme, a.compact)
-		a.test = newTestModel(cs, a.store)
+		a.test = newSpeedModel(cs, a.store)
 		a.test.width = a.width
 		a.test.height = a.height
 		a.test.history = a.history
@@ -114,22 +114,10 @@ func (a *App) applyTheme(name string) {
 		a.settings.applyTheme(t)
 	}
 	if a.test != nil {
-		a.test.theme = t
-		if a.test.dlGraph != nil {
-			a.test.dlGraph.bottom, a.test.dlGraph.top = t.GraphDownBottom, t.GraphDownTop
-		}
-		if a.test.ulGraph != nil {
-			a.test.ulGraph.bottom, a.test.ulGraph.top = t.GraphUpBottom, t.GraphUpTop
-		}
+		a.test.setTheme(t)
 	}
 	if a.monitor != nil {
-		a.monitor.theme = t
-		if a.monitor.dlGraph != nil {
-			a.monitor.dlGraph.bottom, a.monitor.dlGraph.top = t.GraphDownBottom, t.GraphDownTop
-		}
-		if a.monitor.ulGraph != nil {
-			a.monitor.ulGraph.bottom, a.monitor.ulGraph.top = t.GraphUpBottom, t.GraphUpTop
-		}
+		a.monitor.setTheme(t)
 	}
 }
 
@@ -219,11 +207,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case saveRunMsg:
 		if a.store != nil {
-			if _, err := a.store.SaveTestRun(msg.run); err == nil {
+			if msg.renameID > 0 {
+				if err := a.store.RenameRun(msg.renameID, msg.run.Name); err == nil {
+					a.reloadHistory()
+					if a.test != nil {
+						a.test.history = a.history
+						a.test.loadAverages()
+						a.test.setToast("Renamed · " + msg.run.Name)
+					}
+				}
+			} else if id, err := a.store.SaveTestRun(msg.run); err == nil {
 				a.reloadHistory()
 				if a.test != nil {
+					a.test.lastSavedID = id
 					a.test.history = a.history
-					a.test.savedFlash = "Saved · " + msg.run.Name
+					a.test.loadAverages()
+					a.test.setToast("Saved · " + msg.run.Name)
 				}
 			}
 		}

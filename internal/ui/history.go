@@ -13,23 +13,17 @@ import (
 	apptheme "github.com/Foxemsx/riptide/internal/theme"
 )
 
-// historyLimit is how many recent runs we always show.
-const historyLimit = 10
+const (
+	historyLimit        = 10
+	historySideMinWidth = 112
+)
 
-// historySideMinWidth: terminal must be at least this wide to place history
-// beside the speed-test card instead of below it.
-const historySideMinWidth = 110
+func historyBlock(t apptheme.Theme, runs []db.TestRun, width int, unit unitMode) string {
+	width = max(width, 32)
+	bg := t.Surface()
+	ink := t.InkColor()
+	innerW := max(width-4, 26)
 
-// historyBlock renders a polished "Recent tests" card for the speed-test view.
-// Speeds are converted with the same unitMode as the main card (toggle with c).
-func historyBlock(theme apptheme.Theme, runs []db.TestRun, width int, unit unitMode, hint string) string {
-	if width < 28 {
-		width = 28
-	}
-	bg := theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
-
-	plain := lipgloss.NewStyle().Background(bg)
 	fg := func(c lipgloss.TerminalColor, bold bool) lipgloss.Style {
 		s := lipgloss.NewStyle().Foreground(c).Background(bg)
 		if bold {
@@ -37,117 +31,75 @@ func historyBlock(theme apptheme.Theme, runs []db.TestRun, width int, unit unitM
 		}
 		return s
 	}
-	innerW := width - 4
-	if innerW < 24 {
-		innerW = 24
-	}
-	line := func(parts ...string) string {
-		return lipgloss.NewStyle().
-			Width(innerW).
-			Background(bg).
-			Inline(true).
-			Render(strings.Join(parts, ""))
-	}
+	sp := lipgloss.NewStyle().Background(bg).Render(" ")
 
-	titleChip := lipgloss.NewStyle().
-		Foreground(ink).
-		Background(theme.AccentLat).
-		Bold(true).
-		Padding(0, 1).
-		Render("Recent tests")
-
-	unitChip := lipgloss.NewStyle().
-		Foreground(ink).
-		Background(theme.AccentDL).
-		Bold(true).
-		Padding(0, 1).
-		Render(unit.label())
+	title := chip(t.AccentLat, ink, "Recent tests")
+	unitPill := chip(t.AccentDL, ink, unit.label())
 
 	var body []string
-	body = append(body, line(
-		titleChip,
-		plain.Render(" "),
-		unitChip,
-		plain.Render(" "),
-		fg(theme.Muted, false).Render("latest 10"),
-	))
-	body = append(body, line(fg(theme.Border, false).Render(strings.Repeat("─", min(innerW, 48)))))
+	body = append(body, fillLine(innerW, bg, title, sp, unitPill, sp, fg(t.Muted, false).Render("latest 10")))
+	body = append(body, fillLine(innerW, bg, fg(t.Border, false).Render(strings.Repeat("─", innerW))))
 
-	// Column widths adapt to card width.
-	nameW := 14
-	rateW := 9
-	if innerW >= 52 {
-		nameW = 16
-		rateW = 10
-	}
-	if innerW < 40 {
-		nameW = 10
+	whenW := 10
+	rateW := 7
+	pingW := 5
+	if innerW >= 48 {
+		whenW = 11
 		rateW = 8
+		pingW = 6
 	}
-	whenW := 11
-	pingW := 6
+	nameW := max(innerW-whenW-rateW*2-pingW-2, 8)
 
 	if len(runs) == 0 {
-		body = append(body, line(fg(theme.Muted, false).Render("No runs yet — finish a test")))
-		body = append(body, line(fg(theme.Muted, false).Render("or press s to name one.")))
+		body = append(body, fillLine(innerW, bg, fg(t.Muted, false).Render("No runs yet — finish a test or press s.")))
 	} else {
-		// Header with unit-aware rate labels
 		ulab := unit.short()
-		body = append(body, line(
-			fg(theme.Muted, true).Render(padRight("when", whenW)),
-			fg(theme.Muted, true).Render(padRight("name", nameW)),
-			fg(theme.Muted, true).Render(padLeft("↓"+ulab, rateW)),
-			fg(theme.Muted, true).Render(padLeft("↑"+ulab, rateW)),
-			fg(theme.Muted, true).Render(padLeft("ping", pingW)),
+		body = append(body, fillLine(innerW, bg,
+			fg(t.Muted, true).Render("  "+padRight("when", whenW)),
+			fg(t.Muted, true).Render(padRight("name", nameW)),
+			fg(t.Muted, true).Render(padLeft("↓"+ulab, rateW)),
+			fg(t.Muted, true).Render(padLeft("↑"+ulab, rateW)),
+			fg(t.Muted, true).Render(padLeft("ping", pingW)),
 		))
 		for i, r := range runs {
 			if i >= historyLimit {
 				break
 			}
+			marker := "  "
+			if i == 0 {
+				marker = "▸ "
+			}
 			when := padRight(db.FormatWhen(r.CreatedAt), whenW)
 			name := padRight(truncate(r.Name, nameW-1), nameW)
-			dl := padLeft(fmtSpeedUnit(r.DownloadMbps, unit), rateW)
-			ul := padLeft(fmtSpeedUnit(r.UploadMbps, unit), rateW)
+			dl := padLeft(unit.formatCompact(r.DownloadMbps), rateW)
+			ul := padLeft(unit.formatCompact(r.UploadMbps), rateW)
 			pg := padLeft(fmt.Sprintf("%.0f", r.PingMs), pingW)
-			nameStyle := fg(theme.Foreground, i == 0)
-			body = append(body, line(
-				fg(theme.Muted, false).Render(when),
-				nameStyle.Render(name),
-				fg(theme.Download, i == 0).Render(dl),
-				fg(theme.Upload, i == 0).Render(ul),
-				fg(theme.Latency, false).Render(pg),
+			body = append(body, fillLine(innerW, bg,
+				fg(t.AccentDL, i == 0).Render(marker),
+				fg(t.Muted, false).Render(when),
+				fg(t.Foreground, i == 0).Render(name),
+				fg(t.Download, i == 0).Render(dl),
+				fg(t.Upload, i == 0).Render(ul),
+				fg(t.Latency, false).Render(pg),
 			))
 		}
 	}
 
-	if hint != "" {
-		body = append(body, line(""))
-		body = append(body, line(fg(theme.Muted, false).Render(hint)))
-	} else {
-		body = append(body, line(""))
-		body = append(body, line(fg(theme.Muted, false).Render("c units  ·  s save")))
-	}
-
-	content := strings.Join(body, "\n")
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(theme.Border).
+		BorderForeground(t.Border).
 		Background(bg).
 		Padding(0, 1).
 		Width(width).
-		Render(content)
+		Render(strings.Join(body, "\n"))
 }
 
-// averageBlock renders a polished "Your usual average" card for the speed-test
-// view, summarizing the mean download / upload / ping across all saved runs.
-func averageBlock(theme apptheme.Theme, avg db.Averages, unit unitMode, width int) string {
-	if width < 28 {
-		width = 28
-	}
-	bg := theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
+func averageBlock(t apptheme.Theme, avg db.Averages, unit unitMode, width int) string {
+	width = max(width, 32)
+	bg := t.Surface()
+	ink := t.InkColor()
+	innerW := max(width-4, 26)
 
-	plain := lipgloss.NewStyle().Background(bg)
 	fg := func(c lipgloss.TerminalColor, bold bool) lipgloss.Style {
 		s := lipgloss.NewStyle().Foreground(c).Background(bg)
 		if bold {
@@ -155,62 +107,121 @@ func averageBlock(theme apptheme.Theme, avg db.Averages, unit unitMode, width in
 		}
 		return s
 	}
-	innerW := width - 4
-	if innerW < 24 {
-		innerW = 24
-	}
-	line := func(parts ...string) string {
-		return lipgloss.NewStyle().
-			Width(innerW).
-			Background(bg).
-			Inline(true).
-			Render(strings.Join(parts, ""))
-	}
-
-	titleChip := lipgloss.NewStyle().
-		Foreground(ink).
-		Background(theme.AccentHL).
-		Bold(true).
-		Padding(0, 1).
-		Render("Your usual average")
+	sp := lipgloss.NewStyle().Background(bg).Render(" ")
 
 	var body []string
-	body = append(body, line(
-		titleChip,
-		plain.Render(" "),
-		fg(theme.Muted, false).Render("all saved runs"),
-	))
-	body = append(body, line(fg(theme.Border, false).Render(strings.Repeat("─", min(innerW, 48)))))
+	body = append(body, fillLine(innerW, bg, chip(t.AccentHL, ink, "Average"), sp, fg(t.Muted, false).Render("all saved runs")))
+	body = append(body, fillLine(innerW, bg, fg(t.Border, false).Render(strings.Repeat("─", innerW))))
 
 	if avg.Count == 0 {
-		body = append(body, line(fg(theme.Muted, false).Render("No runs yet — finish a test")))
-		body = append(body, line(fg(theme.Muted, false).Render("to see your average.")))
+		body = append(body, fillLine(innerW, bg, fg(t.Muted, false).Render("Complete a test to track your baseline.")))
 	} else {
-		ulab := unit.short()
-		dl := fmtSpeedUnit(avg.DownloadMbps, unit)
-		ul := fmtSpeedUnit(avg.UploadMbps, unit)
+		dl := unit.formatCompact(avg.DownloadMbps)
+		ul := unit.formatCompact(avg.UploadMbps)
 		pg := fmt.Sprintf("%.0f ms", avg.PingMs)
-		val := lipgloss.JoinHorizontal(lipgloss.Center,
-			fg(theme.Download, true).Render("↓ "+dl),
-			plain.Render("   "),
-			fg(theme.Upload, true).Render("↑ "+ul),
-			plain.Render("   "),
-			fg(theme.Latency, true).Render("◷ "+pg),
-		)
-		body = append(body, line(val))
-		body = append(body, line(fg(theme.Muted, false).Render(
-			fmt.Sprintf("over %d run%s · in %s", avg.Count, plural(avg.Count), ulab),
+		sep := fg(t.Border, false).Render("  ·  ")
+		body = append(body, fillLine(innerW, bg,
+			fg(t.Download, true).Render("↓ "+dl),
+			sep,
+			fg(t.Upload, true).Render("↑ "+ul),
+			sep,
+			fg(t.Latency, true).Render("◷ "+pg),
+		))
+		body = append(body, fillLine(innerW, bg, fg(t.Muted, false).Render(
+			fmt.Sprintf("across %d run%s (%s)", avg.Count, plural(avg.Count), unit.label()),
 		)))
 	}
 
-	content := strings.Join(body, "\n")
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(theme.Border).
+		BorderForeground(t.Border).
 		Background(bg).
 		Padding(0, 1).
 		Width(width).
-		Render(content)
+		Render(strings.Join(body, "\n"))
+}
+
+func qualityBlock(t apptheme.Theme, dl, ul, ping float64, hasData bool, width int) string {
+	width = max(width, 32)
+	bg := t.Surface()
+	ink := t.InkColor()
+	innerW := max(width-4, 26)
+
+	fg := func(c lipgloss.TerminalColor, bold bool) lipgloss.Style {
+		s := lipgloss.NewStyle().Foreground(c).Background(bg)
+		if bold {
+			s = s.Bold(true)
+		}
+		return s
+	}
+	sp := lipgloss.NewStyle().Background(bg).Render(" ")
+
+	var body []string
+	body = append(body, fillLine(innerW, bg, chip(t.AccentLat, ink, "Good for"), sp, fg(t.Muted, false).Render("real-world readiness")))
+	body = append(body, fillLine(innerW, bg, fg(t.Border, false).Render(strings.Repeat("─", innerW))))
+
+	if !hasData {
+		body = append(body, fillLine(innerW, bg, fg(t.Muted, false).Render("Finish a test to grade activities.")))
+		return lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(t.Border).
+			Background(bg).
+			Padding(0, 1).
+			Width(width).
+			Render(strings.Join(body, "\n"))
+	}
+
+	nameW := max(innerW-11, 10)
+	for _, a := range []string{"gaming", "4k", "2k", "1080p", "calls"} {
+		label, col := gradeActivity(t, dl, ul, ping, a)
+		sym := "✗"
+		switch label {
+		case "Perfect", "Good":
+			sym = "✓"
+		case "Fair":
+			sym = "~"
+		}
+		body = append(body, fillLine(innerW, bg,
+			fg(col, true).Render(sym+" "),
+			fg(t.Foreground, false).Render(padRight(activityLabel(a), nameW)),
+			fg(col, true).Render(padLeft(label, 9)),
+		))
+	}
+
+	body = append(body, fillLine(innerW, bg, fg(t.Border, false).Render(strings.Repeat("─", innerW))))
+	body = append(body, fillLine(innerW, bg, fg(t.Muted, true).Render("Estimated transfer times")))
+
+	labelW := max(innerW-13, 10)
+	type est struct {
+		dir   string
+		label string
+		gb    float64
+		speed float64
+		col   lipgloss.TerminalColor
+	}
+	for _, e := range []est{
+		{"↓", "100 GB game", 100, dl, t.Download},
+		{"↓", "25 GB 4K movie", 25, dl, t.Download},
+		{"↑", "1 GB file", 1, ul, t.Upload},
+		{"↑", "10 GB backup", 10, ul, t.Upload},
+	} {
+		if e.speed <= 0 {
+			continue
+		}
+		body = append(body, fillLine(innerW, bg,
+			fg(e.col, true).Render(e.dir+" "),
+			fg(t.Foreground, false).Render(padRight(e.label, labelW)),
+			fg(t.Muted, false).Render(padLeft("≈ "+estimateDuration(e.gb, e.speed), 11)),
+		))
+	}
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(t.Border).
+		Background(bg).
+		Padding(0, 1).
+		Width(width).
+		Render(strings.Join(body, "\n"))
 }
 
 func plural(n int) string {
@@ -220,170 +231,35 @@ func plural(n int) string {
 	return "s"
 }
 
-// qualityBad is the accent for a failing verdict (no adaptive red in the theme).
-var qualityBad = lipgloss.Color("#ff6b6b")
-
-// qualityBlock grades your connection against common real-world activities and
-// shows whether it is Perfect / Good / Fair / Bad for each. Grades use widely
-// published bandwidth needs (Netflix 4K ≈ 25 Mbps, 2K ≈ 15 Mbps, 1080p ≈ 8 Mbps,
-// HD video calls ≈ 4 Mbps up+down) and ping for gaming (≤20ms great, ≤50ms ok).
-func qualityBlock(theme apptheme.Theme, dl, ul, ping float64, hasData bool, width int) string {
-	if width < 28 {
-		width = 28
-	}
-	bg := theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
-
-	plain := lipgloss.NewStyle().Background(bg)
-	fg := func(c lipgloss.TerminalColor, bold bool) lipgloss.Style {
-		s := lipgloss.NewStyle().Foreground(c).Background(bg)
-		if bold {
-			s = s.Bold(true)
-		}
-		return s
-	}
-	innerW := width - 4
-	if innerW < 24 {
-		innerW = 24
-	}
-	line := func(parts ...string) string {
-		return lipgloss.NewStyle().
-			Width(innerW).
-			Background(bg).
-			Inline(true).
-			Render(strings.Join(parts, ""))
-	}
-
-	titleChip := lipgloss.NewStyle().
-		Foreground(ink).
-		Background(theme.AccentLat).
-		Bold(true).
-		Padding(0, 1).
-		Render("Good for")
-
-	var body []string
-	body = append(body, line(
-		titleChip,
-		plain.Render(" "),
-		fg(theme.Muted, false).Render("your average connection"),
-	))
-	body = append(body, line(fg(theme.Border, false).Render(strings.Repeat("─", min(innerW, 48)))))
-
-	if !hasData {
-		body = append(body, line(fg(theme.Muted, false).Render("Finish a test to see what")))
-		body = append(body, line(fg(theme.Muted, false).Render("your connection handles.")))
-		content := strings.Join(body, "\n")
-		return lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(theme.Border).
-			Background(bg).
-			Padding(0, 1).
-			Width(width).
-			Render(content)
-	}
-
-	// Subtitle with the basis values.
-	sub := fmt.Sprintf("↓ %.0f · ↑ %.0f · %.0fms", dl, ul, ping)
-	body = append(body, line(fg(theme.Muted, false).Render(sub)))
-	body = append(body, line(""))
-
-	nameW := innerW - 12
-	if nameW < 10 {
-		nameW = 10
-	}
-	for _, a := range []string{"gaming", "4k", "2k", "1080p", "calls"} {
-		label, color := gradeActivity(theme, dl, ul, ping, a)
-		sym := "✗"
-		switch label {
-		case "Perfect", "Good":
-			sym = "✓"
-		case "Fair":
-			sym = "~"
-		}
-		disp := activityLabel(a)
-		row := lipgloss.JoinHorizontal(lipgloss.Left,
-			fg(color, true).Render(sym+" "),
-			fg(theme.Foreground, false).Render(padRight(disp, nameW)),
-			fg(color, true).Render(label),
-		)
-		body = append(body, line(row))
-	}
-
-	// Tangible time estimates from your actual speeds.
-	body = append(body, line(""))
-	body = append(body, line(fg(theme.Muted, true).Render("at your speed")))
-	labelW := innerW - 14
-	if labelW < 10 {
-		labelW = 10
-	}
-	type est struct {
-		dir   string
-		label string
-		gb    float64
-		speed float64
-		col   lipgloss.TerminalColor
-	}
-	for _, e := range []est{
-		{"↓", "100 GB game", 100, dl, theme.Download},
-		{"↓", "25 GB 4K movie", 25, dl, theme.Download},
-		{"↑", "1 GB file", 1, ul, theme.Upload},
-		{"↑", "10 GB backup", 10, ul, theme.Upload},
-	} {
-		if e.speed <= 0 {
-			continue
-		}
-		row := lipgloss.JoinHorizontal(lipgloss.Left,
-			fg(e.col, true).Render(e.dir+" "),
-			fg(theme.Foreground, false).Render(padRight(e.label, labelW)),
-			fg(theme.Muted, false).Render("≈ "+estimateDuration(e.gb, e.speed)),
-		)
-		body = append(body, line(row))
-	}
-
-	content := strings.Join(body, "\n")
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(theme.Border).
-		Background(bg).
-		Padding(0, 1).
-		Width(width).
-		Render(content)
-}
-
-// estimateDuration returns a human transfer time for gb at the given Mbps.
 func estimateDuration(gb, mbps float64) string {
 	if mbps <= 0 {
 		return "—"
 	}
-	secs := (gb * 1e9) / (mbps * 125000)
-	if secs < 1 {
+	secs := (gb * 1e9) / (mbps * 125_000)
+	switch {
+	case secs < 1:
 		return "<1s"
-	}
-	if secs < 60 {
+	case secs < 60:
 		return fmt.Sprintf("%.0fs", secs)
-	}
-	if secs < 3600 {
-		m := int(secs / 60)
-		s := int(secs) % 60
+	case secs < 3600:
+		m, s := int(secs)/60, int(secs)%60
 		if s == 0 {
 			return fmt.Sprintf("%dm", m)
 		}
 		return fmt.Sprintf("%dm %ds", m, s)
-	}
-	if secs < 86400 {
-		h := int(secs / 3600)
-		m := int(secs/60) % 60
+	case secs < 86400:
+		h, m := int(secs)/3600, (int(secs)/60)%60
 		if m == 0 {
 			return fmt.Sprintf("%dh", h)
 		}
 		return fmt.Sprintf("%dh %dm", h, m)
+	default:
+		d, h := int(secs)/86400, (int(secs)/3600)%24
+		if h == 0 {
+			return fmt.Sprintf("%dd", d)
+		}
+		return fmt.Sprintf("%dd %dh", d, h)
 	}
-	d := int(secs / 86400)
-	h := int(secs/3600) % 24
-	if h == 0 {
-		return fmt.Sprintf("%dd", d)
-	}
-	return fmt.Sprintf("%dd %dh", d, h)
 }
 
 func activityLabel(a string) string {
@@ -398,95 +274,86 @@ func activityLabel(a string) string {
 		return "1080p video"
 	case "calls":
 		return "Video calls"
+	default:
+		return a
 	}
-	return a
 }
 
-// gradeActivity returns a verdict word and its accent color for one activity.
-func gradeActivity(theme apptheme.Theme, dl, ul, ping float64, kind string) (string, lipgloss.TerminalColor) {
+func gradeActivity(t apptheme.Theme, dl, ul, ping float64, kind string) (string, lipgloss.TerminalColor) {
+	bad := t.DangerColor()
 	switch kind {
 	case "gaming":
-		// Latency dominates; a little bandwidth is enough.
 		switch {
 		case ping <= 20 && dl >= 10:
-			return "Perfect", theme.Highlight
+			return "Perfect", t.Highlight
 		case ping <= 50 && dl >= 10:
-			return "Good", theme.Download
+			return "Good", t.Download
 		case ping <= 100:
-			return "Fair", theme.Upload
+			return "Fair", t.Upload
 		default:
-			return "Bad", qualityBad
+			return "Bad", bad
 		}
 	case "4k":
-		// Netflix recommends 25 Mbps for UHD 4K.
 		switch {
 		case dl >= 50:
-			return "Perfect", theme.Highlight
+			return "Perfect", t.Highlight
 		case dl >= 25:
-			return "Good", theme.Download
+			return "Good", t.Download
 		case dl >= 15:
-			return "Fair", theme.Upload
+			return "Fair", t.Upload
 		default:
-			return "Bad", qualityBad
+			return "Bad", bad
 		}
 	case "2k":
-		// ~15 Mbps for 1440p.
 		switch {
 		case dl >= 30:
-			return "Perfect", theme.Highlight
+			return "Perfect", t.Highlight
 		case dl >= 15:
-			return "Good", theme.Download
+			return "Good", t.Download
 		case dl >= 8:
-			return "Fair", theme.Upload
+			return "Fair", t.Upload
 		default:
-			return "Bad", qualityBad
+			return "Bad", bad
 		}
 	case "1080p":
-		// ~8 Mbps for 1080p.
 		switch {
 		case dl >= 15:
-			return "Perfect", theme.Highlight
+			return "Perfect", t.Highlight
 		case dl >= 8:
-			return "Good", theme.Download
+			return "Good", t.Download
 		case dl >= 4:
-			return "Fair", theme.Upload
+			return "Fair", t.Upload
 		default:
-			return "Bad", qualityBad
+			return "Bad", bad
 		}
 	case "calls":
-		// ~4 Mbps up+down for HD video calls.
 		switch {
 		case ul >= 10 && dl >= 10:
-			return "Perfect", theme.Highlight
+			return "Perfect", t.Highlight
 		case ul >= 4 && dl >= 4:
-			return "Good", theme.Download
+			return "Good", t.Download
 		case ul >= 2 && dl >= 2:
-			return "Fair", theme.Upload
+			return "Fair", t.Upload
 		default:
-			return "Bad", qualityBad
+			return "Bad", bad
 		}
 	}
-	return "—", theme.Muted
+	return "—", t.Muted
 }
 
-// fmtSpeedUnit formats a Mbps value under the active unitMode for history rows.
-func fmtSpeedUnit(mbps float64, u unitMode) string {
-	return u.formatCompact(mbps)
+// saveRunMsg requests saving a new run (or renaming an existing one when renameID > 0).
+type saveRunMsg struct {
+	renameID int64
+	run      db.TestRun
 }
 
-func fmtMbpsShort(mbps float64) string {
-	return fmtSpeedUnit(mbps, unitAuto)
-}
-
-// --- save name modal -----------------------------------------------------
-
-// savePromptModel is a small centered modal for naming a run before save.
 type savePromptModel struct {
 	theme                        apptheme.Theme
 	width                        int
 	height                       int
 	input                        textinput.Model
-	kind                         string // speed
+	kind                         string
+	renameID                     int64
 	dl, ul, ping, dlPeak, ulPeak float64
 	server                       string
 	active                       bool
@@ -502,7 +369,7 @@ func newSavePrompt(theme apptheme.Theme, kind string) savePromptModel {
 }
 
 func (s *savePromptModel) styleInput() {
-	bg := s.theme.MenuIdleFill
+	bg := s.theme.Surface()
 	s.input.PromptStyle = lipgloss.NewStyle().Foreground(s.theme.AccentHL).Background(bg).Bold(true)
 	s.input.TextStyle = lipgloss.NewStyle().Foreground(s.theme.Foreground).Background(bg)
 	s.input.PlaceholderStyle = lipgloss.NewStyle().Foreground(s.theme.Muted).Background(bg)
@@ -510,7 +377,8 @@ func (s *savePromptModel) styleInput() {
 	s.input.Cursor.TextStyle = lipgloss.NewStyle().Foreground(s.theme.Foreground).Background(bg)
 }
 
-func (s *savePromptModel) open(dl, ul, ping, dlPeak, ulPeak float64, server string) {
+func (s *savePromptModel) open(renameID int64, dl, ul, ping, dlPeak, ulPeak float64, server string) {
+	s.renameID = renameID
 	s.dl, s.ul, s.ping = dl, ul, ping
 	s.dlPeak, s.ulPeak = dlPeak, ulPeak
 	s.server = server
@@ -526,18 +394,12 @@ func (s *savePromptModel) close() {
 	s.input.Blur()
 }
 
-// saveRunMsg is emitted when the user confirms a named save.
-type saveRunMsg struct {
-	run db.TestRun
-}
-
 func (s *savePromptModel) Update(msg tea.Msg) tea.Cmd {
 	if !s.active {
 		return nil
 	}
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
+	if key, ok := msg.(tea.KeyMsg); ok {
+		switch key.String() {
 		case "esc":
 			s.close()
 			return nil
@@ -557,8 +419,9 @@ func (s *savePromptModel) Update(msg tea.Msg) tea.Cmd {
 				Server:       s.server,
 				CreatedAt:    time.Now(),
 			}
+			id := s.renameID
 			s.close()
-			return func() tea.Msg { return saveRunMsg{run: run} }
+			return func() tea.Msg { return saveRunMsg{renameID: id, run: run} }
 		}
 	}
 	var cmd tea.Cmd
@@ -572,17 +435,10 @@ func (s *savePromptModel) View() string {
 	}
 	s.styleInput()
 
-	bg := s.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
-	const innerW = 44
+	bg := s.theme.Surface()
+	ink := s.theme.InkColor()
+	const innerW = 46
 
-	line := func(parts ...string) string {
-		return lipgloss.NewStyle().
-			Width(innerW).
-			Background(bg).
-			Inline(true).
-			Render(strings.Join(parts, ""))
-	}
 	fg := func(c lipgloss.TerminalColor, bold bool) lipgloss.Style {
 		st := lipgloss.NewStyle().Foreground(c).Background(bg)
 		if bold {
@@ -591,45 +447,38 @@ func (s *savePromptModel) View() string {
 		return st
 	}
 
-	titleChip := lipgloss.NewStyle().
-		Foreground(ink).Background(s.theme.AccentHL).Bold(true).Padding(0, 1).
-		Render("Save test run")
-
-	s.input.Width = innerW - 2
-	if s.input.Width < 8 {
-		s.input.Width = 8
+	heading := "Save test run"
+	if s.renameID > 0 {
+		heading = "Rename test run"
 	}
-	inputView := lipgloss.NewStyle().Background(bg).Render(s.input.View())
-	inputLine := lipgloss.PlaceHorizontal(
-		innerW, lipgloss.Left, inputView,
-		lipgloss.WithWhitespaceBackground(bg),
-	)
 
-	body := strings.Join([]string{
-		line(titleChip),
-		line(""),
-		line(fg(s.theme.Muted, false).Render("Name it, then enter to store · esc to cancel")),
-		line(""),
-		line(
-			fg(s.theme.Download, true).Render(fmt.Sprintf("↓ %s", fmtMbpsShort(s.dl))),
+	s.input.Width = innerW - 4
+	inputView := lipgloss.NewStyle().Background(bg).Render(s.input.View())
+	inputLine := lipgloss.PlaceHorizontal(innerW, lipgloss.Left, inputView, lipgloss.WithWhitespaceBackground(bg))
+
+	body := []string{
+		fillLine(innerW, bg, chip(s.theme.AccentHL, ink, heading)),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg,
+			fg(s.theme.Download, true).Render("↓ "+unitAuto.formatCompact(s.dl)+" Mbps"),
 			fg(s.theme.Muted, false).Render("   "),
-			fg(s.theme.Upload, true).Render(fmt.Sprintf("↑ %s", fmtMbpsShort(s.ul))),
+			fg(s.theme.Upload, true).Render("↑ "+unitAuto.formatCompact(s.ul)+" Mbps"),
 			fg(s.theme.Muted, false).Render("   "),
 			fg(s.theme.Latency, true).Render(fmt.Sprintf("◷ %.0f ms", s.ping)),
 		),
-		line(""),
+		fillLine(innerW, bg, ""),
 		inputLine,
-		line(""),
-		line(fg(s.theme.Muted, false).Render("enter save  ·  esc cancel")),
-	}, "\n")
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, fg(s.theme.Muted, false).Render("enter confirm  ·  esc cancel")),
+	}
 
 	panel := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(s.theme.Highlight).
+		BorderForeground(s.theme.AccentHL).
 		Background(bg).
 		Padding(1, 2).
 		Width(innerW + 4).
-		Render(body)
+		Render(strings.Join(body, "\n"))
 
 	return apptheme.PaintScreen(s.theme, s.width, s.height, panel)
 }
