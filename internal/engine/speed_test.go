@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -39,8 +43,7 @@ func TestCountingReader(t *testing.T) {
 func TestRunWithConfigLocalServer(t *testing.T) {
 	payload := bytes.Repeat([]byte("a"), 64*1024)
 
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/config":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -48,7 +51,7 @@ func TestRunWithConfigLocalServer(t *testing.T) {
 					"location": map[string]string{"city": "Prague", "country": "CZ"},
 				},
 				"targets": []map[string]string{
-					{"url": srv.URL + "/transfer", "name": "local-1"},
+					{"url": "https://" + r.Host + "/transfer", "name": "local-1"},
 				},
 			})
 		case "/transfer":
@@ -77,6 +80,7 @@ func TestRunWithConfigLocalServer(t *testing.T) {
 		Connections: 2,
 		Duration:    250 * time.Millisecond,
 		ConfigURL:   srv.URL + "/config",
+		testClient:  srv.Client(),
 		SkipPause:   true,
 	})
 
@@ -123,7 +127,7 @@ func TestRunWithConfigLocalServer(t *testing.T) {
 }
 
 func TestRunWithConfigDiscoveryError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	}))
 	defer srv.Close()
@@ -133,6 +137,7 @@ func TestRunWithConfigDiscoveryError(t *testing.T) {
 		Connections: 1,
 		Duration:    100 * time.Millisecond,
 		ConfigURL:   srv.URL,
+		testClient:  srv.Client(),
 		SkipPause:   true,
 	})
 
@@ -143,7 +148,7 @@ func TestRunWithConfigDiscoveryError(t *testing.T) {
 }
 
 func TestRunWithConfigCancel(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))
 	defer srv.Close()
@@ -159,11 +164,94 @@ func TestRunWithConfigCancel(t *testing.T) {
 		Connections: 1,
 		Duration:    5 * time.Second,
 		ConfigURL:   srv.URL,
+		testClient:  srv.Client(),
 		SkipPause:   true,
 	})
 
 	res := <-p.Result
-	if res.Err == nil {
+	if !errors.Is(res.Err, context.Canceled) {
 		t.Fatal("expected context cancellation error")
+	}
+}
+
+func TestRejectedTransfers(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			var rejects atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/config" {
+					fmt.Fprintf(w, `{"targets":[{"url":"https://%s/test"}]}`, r.Host)
+					return
+				}
+				if r.Method == method {
+					rejects.Add(1)
+					http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = io.WriteString(w, "data")
+			}))
+			defer srv.Close()
+			p := NewProgress()
+			RunWithConfig(context.Background(), p, Config{Connections: 1, Duration: 320 * time.Millisecond, ConfigURL: srv.URL + "/config", SkipPause: true, testClient: srv.Client()})
+			r := <-p.Result
+			if r.Err == nil || rejects.Load() == 0 {
+				t.Fatalf("unexpected result: %+v", r)
+			}
+			if method != http.MethodHead && rejects.Load() > 4 {
+				t.Fatalf("unbounded retry: %d requests", rejects.Load())
+			}
+			if method == http.MethodPost && r.UploadMbps != 0 || method == http.MethodGet && r.DownloadMbps != 0 {
+				t.Fatalf("counted an HTTP error: %+v", r)
+			}
+		})
+	}
+}
+
+func TestDeadlineWhileStreaming(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", 4096))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	n, _, err := runWorkers(context.Background(), srv.Client(), []string{srv.URL}, 1, 400*time.Millisecond, &byteCounter{}, nil)
+	if err != nil || n != 4096 {
+		t.Fatalf("valid timed stream: bytes=%d err=%v", n, err)
+	}
+}
+
+func TestDiscoveryPolicy(t *testing.T) {
+	for _, raw := range []string{"http://api.fast.com/x", "https://example.org/test", "https://localhost/test", strings.Repeat("a", 4100)} {
+		if allowedURL(raw, "") {
+			t.Errorf("accepted %q", raw[:min(len(raw), 80)])
+		}
+	}
+	if !allowedURL("https://edge.oca.nflxvideo.net/test", "") {
+		t.Fatal("valid CDN target rejected")
+	}
+	for _, kind := range []string{"size", "count", "redirect"} {
+		t.Run(kind, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch kind {
+				case "size":
+					_, _ = io.WriteString(w, strings.Repeat(" ", 256<<10)+`{}`)
+				case "count":
+					targets := make([]target, 33)
+					for i := range targets {
+						targets[i].URL = "https://" + r.Host
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"targets": targets})
+				case "redirect":
+					http.Redirect(w, r, "http://"+r.Host+"/", http.StatusFound)
+				}
+			}))
+			defer srv.Close()
+			p := NewProgress()
+			RunWithConfig(context.Background(), p, Config{testClient: srv.Client(), ConfigURL: srv.URL})
+			if r := <-p.Result; r.Err == nil {
+				t.Fatalf("accepted %s", kind)
+			}
+		})
 	}
 }

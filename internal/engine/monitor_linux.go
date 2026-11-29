@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,20 +11,28 @@ import (
 	"strings"
 )
 
-func readInterfaceCounters() (map[string]ifaceCounters, []string) {
+func readInterfaceCounters(_ context.Context) (map[string]ifaceCounters, []string) {
+	return readLinuxCounters("/sys/class/net", os.Getenv("RIPTIDE_INTERFACE"))
+}
+
+func readLinuxCounters(root, selected string) (map[string]ifaceCounters, []string) {
 	total := map[string]ifaceCounters{}
 	var names []string
-
-	entries, err := os.ReadDir("/sys/class/net")
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return total, names
 	}
 	for _, e := range entries {
 		iface := e.Name()
-		if iface == "lo" {
+		if selected != "" {
+			if iface != selected {
+				continue
+			}
+		} else if _, err := os.Stat(filepath.Join(root, iface, "device")); err != nil || iface == "lo" {
+			// Avoid counting stacked tunnel, bridge and VLAN devices twice.
 			continue
 		}
-		operstate, err := os.ReadFile(filepath.Join("/sys/class/net", iface, "operstate"))
+		operstate, err := os.ReadFile(filepath.Join(root, iface, "operstate"))
 		if err != nil {
 			continue
 		}
@@ -33,19 +42,22 @@ func readInterfaceCounters() (map[string]ifaceCounters, []string) {
 			continue
 		}
 
-		rx, err := readSysfsUint64(filepath.Join("/sys/class/net", iface, "statistics", "rx_bytes"))
+		rx, err := readSysfsUint64(filepath.Join(root, iface, "statistics", "rx_bytes"))
 		if err != nil {
 			continue
 		}
-		tx, err := readSysfsUint64(filepath.Join("/sys/class/net", iface, "statistics", "tx_bytes"))
+		tx, err := readSysfsUint64(filepath.Join(root, iface, "statistics", "tx_bytes"))
 		if err != nil {
 			continue
 		}
-		if state == "unknown" && rx == 0 && tx == 0 {
+		if selected == "" && state == "unknown" && rx == 0 && tx == 0 {
 			continue
 		}
-
-		total[iface] = ifaceCounters{rx: rx, tx: tx}
+		index, err := readSysfsUint64(filepath.Join(root, iface, "ifindex"))
+		if err != nil {
+			continue
+		}
+		total[strconv.FormatUint(index, 10)] = ifaceCounters{rx: rx, tx: tx}
 		names = append(names, iface)
 	}
 	slices.Sort(names)

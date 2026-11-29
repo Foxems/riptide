@@ -9,11 +9,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 const (
@@ -33,8 +35,9 @@ const (
 type Config struct {
 	Connections int
 	Duration    time.Duration
-	ConfigURL   string // overrides discovery endpoint (used in tests)
-	SkipPause   bool   // skip brief connected beat (used in tests)
+	ConfigURL   string       // overrides discovery endpoint (used in tests)
+	SkipPause   bool         // skip brief connected beat (used in tests)
+	testClient  *http.Client // private, for same-origin TLS fixtures
 }
 
 type target struct {
@@ -88,10 +91,11 @@ func (p Phase) String() string {
 
 // Sample is one instantaneous throughput reading emitted to the UI.
 type Sample struct {
-	Phase Phase
-	Bytes uint64  // cumulative bytes for the current phase or monitor session
-	Rate  float64 // instantaneous bytes/sec
-	At    time.Time
+	Unavailable bool
+	Phase       Phase
+	Bytes       uint64  // cumulative bytes for the current phase or monitor session
+	Rate        float64 // instantaneous bytes/sec
+	At          time.Time
 }
 
 // Result is the final measurement summary emitted when a speed test ends.
@@ -151,25 +155,47 @@ func (p *Progress) GetErr() error {
 
 func newTransferClient(connections int) *http.Client {
 	pool := max(connections*2, 16)
-	tr := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   8 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		MaxIdleConns:        pool,
-		MaxIdleConnsPerHost: pool,
-		MaxConnsPerHost:     pool,
-		IdleConnTimeout:     30 * time.Second,
-		TLSHandshakeTimeout: 8 * time.Second,
-		DisableCompression:  true,
-	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.MaxConnsPerHost = pool, pool, pool
+	tr.DisableCompression = true
 	return &http.Client{
 		Transport: tr,
 		Timeout:   20 * time.Second,
 	}
 }
 
-func fetchTargets(ctx context.Context, client *http.Client, endpoint string) ([]string, []string, string, error) {
+func allowedURL(raw, fixtureHost string) bool {
+	if len(raw) > 4096 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" || u.Host == "" {
+		return false
+	}
+	if fixtureHost != "" {
+		return u.Host == fixtureHost
+	}
+	h := strings.ToLower(u.Host)
+	return h == "fast.com" || strings.HasSuffix(h, ".fast.com") || strings.HasSuffix(h, ".nflxvideo.net")
+}
+
+func cleanLabel(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= 120 {
+			break
+		}
+		if unicode.IsPrint(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func fetchTargets(ctx context.Context, client *http.Client, endpoint, fixtureHost string) ([]string, []string, string, error) {
+	if !allowedURL(endpoint, fixtureHost) {
+		return nil, nil, "", fmt.Errorf("invalid discovery URL")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("build server request: %w", err)
@@ -185,18 +211,26 @@ func fetchTargets(ctx context.Context, client *http.Client, endpoint string) ([]
 	}
 
 	var cr configResponse
-	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
+	const limit = 256 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(body) > limit {
+		return nil, nil, "", fmt.Errorf("invalid discovery response")
+	}
+	if err := json.Unmarshal(body, &cr); err != nil {
 		return nil, nil, "", fmt.Errorf("could not parse server list: %w", err)
 	}
-	if len(cr.Targets) == 0 {
+	if len(cr.Targets) == 0 || len(cr.Targets) > 32 {
 		return nil, nil, "", fmt.Errorf("no speed-test servers available")
 	}
 
 	urls := make([]string, len(cr.Targets))
 	names := make([]string, len(cr.Targets))
 	for i, t := range cr.Targets {
+		if !allowedURL(t.URL, fixtureHost) {
+			return nil, nil, "", fmt.Errorf("invalid transfer destination")
+		}
 		urls[i] = t.URL
-		names[i] = t.Name
+		names[i] = cleanLabel(t.Name)
 	}
 
 	loc := cr.Client.Location
@@ -207,7 +241,7 @@ func fetchTargets(ctx context.Context, client *http.Client, endpoint string) ([]
 		}
 		region += loc.Country
 	}
-	return urls, names, region, nil
+	return urls, names, cleanLabel(region), nil
 }
 
 type byteCounter struct {
@@ -250,15 +284,15 @@ func makeUploadPayload(size int) []byte {
 	return buf
 }
 
-func runWorkers(ctx context.Context, client *http.Client, urls []string, connections int, duration time.Duration, c *byteCounter, payload []byte) time.Duration {
-	if len(urls) == 0 {
-		return 0
-	}
+func runWorkers(ctx context.Context, client *http.Client, urls []string, connections int, duration time.Duration, live *byteCounter, payload []byte) (uint64, time.Duration, error) {
 	start := time.Now()
 	phaseCtx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
 
 	var wg sync.WaitGroup
+	var accepted atomic.Uint64
+	var lastErr error
+	var mu sync.Mutex
 	for i := range connections {
 		targetURL := urls[i%len(urls)]
 		wg.Add(1)
@@ -266,55 +300,90 @@ func runWorkers(ctx context.Context, client *http.Client, urls []string, connect
 			defer wg.Done()
 			buf := make([]byte, 32*1024)
 			for phaseCtx.Err() == nil {
-				if payload != nil {
-					postOnce(phaseCtx, client, u, payload, c)
-				} else {
-					getOnce(phaseCtx, client, u, buf, c)
+				n, err := transfer(phaseCtx, client, u, buf, payload, live)
+				if err == nil && n > 0 {
+					accepted.Add(n)
+					continue
+				}
+				if err != nil {
+					mu.Lock()
+					lastErr = err
+					mu.Unlock()
+				}
+				select {
+				case <-phaseCtx.Done():
+					return
+				case <-time.After(150 * time.Millisecond):
 				}
 			}
 		}(targetURL)
 	}
 	wg.Wait()
-	return time.Since(start)
+	elapsed := time.Since(start)
+	if ctx.Err() != nil {
+		return 0, elapsed, ctx.Err()
+	}
+	if accepted.Load() == 0 {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no valid transfer")
+		}
+		return 0, elapsed, lastErr
+	}
+	return accepted.Load(), elapsed, nil
 }
 
-func getOnce(ctx context.Context, client *http.Client, url string, buf []byte, c *byteCounter) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func transfer(ctx context.Context, client *http.Client, url string, buf, payload []byte, live *byteCounter) (uint64, error) {
+	method := http.MethodGet
+	var body io.Reader
+	var sent byteCounter
+	if payload != nil {
+		method = http.MethodPost
+		body = &countingReader{bytes.NewReader(payload), &sent}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
-		return
+		return 0, err
+	}
+	if payload != nil {
+		req.ContentLength = int64(len(payload))
+		req.Header.Set("Content-Type", "application/octet-stream")
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return
+		return 0, err
 	}
 	defer resp.Body.Close()
 
-	for ctx.Err() == nil {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, fmt.Errorf("transfer returned HTTP %d", resp.StatusCode)
+	}
+	if payload != nil {
+		n := sent.load()
+		if n != uint64(len(payload)) {
+			return 0, fmt.Errorf("incomplete upload")
+		}
+		live.n.Add(n)
+		// Consume ordinary short acknowledgements for keep-alive without
+		// counting their bodies as transferred upload data.
+		_, _ = io.CopyN(io.Discard, resp.Body, 64<<10)
+		return n, nil
+	}
+	var received uint64
+	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
-			c.add(n)
+			live.add(n)
+			received += uint64(n)
 		}
 		if err != nil {
-			return
+			// A 2xx body streamed up to our phase deadline is a valid sample;
+			// a server-side truncation or parent cancellation isn't.
+			if err == io.EOF || (ctx.Err() == context.DeadlineExceeded && received > 0) {
+				return received, nil
+			}
+			return 0, err
 		}
 	}
-}
-
-func postOnce(ctx context.Context, client *http.Client, url string, payload []byte, c *byteCounter) {
-	cr := &countingReader{r: bytes.NewReader(payload), c: c}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, io.NopCloser(cr))
-	if err != nil {
-		return
-	}
-	req.ContentLength = int64(len(payload))
-	req.Header.Set("Content-Type", "application/octet-stream")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
 }
 
 // measureLatency probes HTTP header RTT without draining the response body.
@@ -350,6 +419,9 @@ func measureLatency(ctx context.Context, client *http.Client, url string) (float
 		}
 		ms := float64(time.Since(start).Nanoseconds()) / 1e6
 		resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return 0, fmt.Errorf("latency probe returned HTTP %d", resp.StatusCode)
+		}
 		return ms, nil
 	}
 
@@ -421,6 +493,7 @@ func RunWithConfig(ctx context.Context, p *Progress, cfg Config) {
 	if cfg.Connections <= 0 {
 		cfg.Connections = DefaultConnections
 	}
+	cfg.Connections = min(cfg.Connections, 32)
 	if cfg.Duration <= 0 {
 		cfg.Duration = DefaultDuration
 	}
@@ -430,6 +503,20 @@ func RunWithConfig(ctx context.Context, p *Progress, cfg Config) {
 	}
 
 	client := newTransferClient(cfg.Connections)
+	fixtureHost := ""
+	if cfg.testClient != nil {
+		copy := *cfg.testClient
+		client = &copy
+		if u, err := url.Parse(endpoint); err == nil {
+			fixtureHost = u.Host
+		}
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 || req.Method != via[0].Method || !allowedURL(req.URL.String(), fixtureHost) {
+			return fmt.Errorf("invalid redirect")
+		}
+		return nil
+	}
 	defer client.CloseIdleConnections()
 
 	var (
@@ -442,10 +529,15 @@ func RunWithConfig(ctx context.Context, p *Progress, cfg Config) {
 	)
 
 	defer func() {
+		if ctx.Err() != nil {
+			runErr = ctx.Err()
+		}
 		if runErr != nil {
 			p.SetErr(runErr)
 		}
-		sendPhase(p, PhaseDone)
+		if runErr == nil {
+			sendPhase(p, PhaseDone)
+		}
 		select {
 		case p.Result <- Result{
 			DownloadMbps: bytesToMbps(dlBytes, dlDur),
@@ -461,7 +553,7 @@ func RunWithConfig(ctx context.Context, p *Progress, cfg Config) {
 	}()
 
 	sendPhase(p, PhaseFinding)
-	urls, names, region, err := fetchTargets(ctx, client, endpoint)
+	urls, names, region, err := fetchTargets(ctx, client, endpoint, fixtureHost)
 	if err != nil {
 		runErr = err
 		return
@@ -483,22 +575,22 @@ func RunWithConfig(ctx context.Context, p *Progress, cfg Config) {
 	}
 
 	sendPhase(p, PhaseDownload)
-	dlBytes, dlPeak, dlDur = runTimedPhase(ctx, client, urls, cfg.Connections, cfg.Duration, nil, p, PhaseDownload)
-	if ctx.Err() != nil {
+	dlBytes, dlPeak, dlDur, runErr = runTimedPhase(ctx, client, urls, cfg.Connections, cfg.Duration, nil, p, PhaseDownload)
+	if runErr != nil {
+		runErr = fmt.Errorf("download: %w", runErr)
 		return
 	}
 
 	sendPhase(p, PhaseUpload)
 	payload := makeUploadPayload(uploadChunkSize)
-	ulBytes, ulPeak, ulDur = runTimedPhase(ctx, client, urls, cfg.Connections, cfg.Duration, payload, p, PhaseUpload)
-	if ctx.Err() != nil {
+	ulBytes, ulPeak, ulDur, runErr = runTimedPhase(ctx, client, urls, cfg.Connections, cfg.Duration, payload, p, PhaseUpload)
+	if runErr != nil {
+		runErr = fmt.Errorf("upload: %w", runErr)
 		return
 	}
 
 	sendPhase(p, PhaseLatency)
-	if ms, err := measureLatency(ctx, client, urls[0]); err == nil {
-		ping = ms
-	}
+	ping, runErr = measureLatency(ctx, client, urls[0])
 }
 
 func runTimedPhase(
@@ -510,7 +602,7 @@ func runTimedPhase(
 	payload []byte,
 	p *Progress,
 	ph Phase,
-) (uint64, float64, time.Duration) {
+) (uint64, float64, time.Duration, error) {
 	c := &byteCounter{}
 	sctx, cancel := context.WithCancel(ctx)
 	peakCh := make(chan float64, 1)
@@ -519,11 +611,11 @@ func runTimedPhase(
 		peakCh <- sampleLoop(sctx, c, p.Samples, ph)
 	}()
 
-	elapsed := runWorkers(ctx, client, urls, connections, duration, c, payload)
+	n, elapsed, err := runWorkers(ctx, client, urls, connections, duration, c, payload)
 	cancel()
 
 	peak := <-peakCh
-	return c.load(), peak, elapsed
+	return n, peak, elapsed, err
 }
 
 func sampleLoop(ctx context.Context, c *byteCounter, live chan<- Sample, ph Phase) float64 {

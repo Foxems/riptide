@@ -3,6 +3,8 @@
 package engine
 
 import (
+	"context"
+	"os"
 	"slices"
 	"strconv"
 	"unsafe"
@@ -10,49 +12,40 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func readInterfaceCounters() (map[string]ifaceCounters, []string) {
+func readInterfaceCounters(ctx context.Context) (map[string]ifaceCounters, []string) {
+	var table *windows.MibIfTable2
+	if ctx.Err() != nil || windows.GetIfTable2Ex(windows.MibIfTableNormal, &table) != nil {
+		return nil, nil
+	}
+	defer windows.FreeMibTable(unsafe.Pointer(table))
+	rows := unsafe.Slice(&table.Table[0], table.NumEntries)
+	return windowsCounters(rows, os.Getenv("RIPTIDE_INTERFACE"))
+}
+
+func windowsCounters(rows []windows.MibIfRow2, selected string) (map[string]ifaceCounters, []string) {
+	const hardwareInterface = 1 // first bit of MIB_IF_ROW2.InterfaceAndOperStatusFlags
 	total := map[string]ifaceCounters{}
 	var names []string
-
-	size := uint32(16 * 1024)
-	for range 4 {
-		buf := make([]byte, size)
-		rc := windows.GetAdaptersAddresses(
-			windows.AF_UNSPEC,
-			windows.GAA_FLAG_SKIP_ANYCAST|windows.GAA_FLAG_SKIP_MULTICAST|windows.GAA_FLAG_SKIP_DNS_SERVER,
-			0,
-			(*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])),
-			&size,
-		)
-		if rc == windows.ERROR_BUFFER_OVERFLOW {
+	for i := range rows {
+		row := &rows[i]
+		if row.OperStatus != windows.IfOperStatusUp {
 			continue
 		}
-		if rc != nil {
-			return total, names
+		key := strconv.FormatUint(row.InterfaceLuid, 10)
+		name := windows.UTF16ToString(row.Alias[:])
+		if name == "" {
+			name = "if " + key
 		}
-
-		for addr := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])); addr != nil; addr = addr.Next {
-			if addr.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK || addr.OperStatus != windows.IfOperStatusUp {
+		if selected != "" {
+			if selected != name {
 				continue
 			}
-
-			var row windows.MibIfRow
-			row.Index = addr.IfIndex
-			if err := windows.GetIfEntry(&row); err != nil {
-				continue
-			}
-
-			key := strconv.FormatUint(uint64(addr.IfIndex), 10)
-			total[key] = ifaceCounters{
-				rx: uint64(row.InOctets),
-				tx: uint64(row.OutOctets),
-			}
-			if name := windows.UTF16PtrToString(addr.FriendlyName); name != "" {
-				names = append(names, name)
-			}
+		} else if row.Type == windows.IF_TYPE_SOFTWARE_LOOPBACK || row.InterfaceAndOperStatusFlags&hardwareInterface == 0 {
+			continue
 		}
-		slices.Sort(names)
-		return total, names
+		total[key] = ifaceCounters{rx: row.InOctets, tx: row.OutOctets}
+		names = append(names, name)
 	}
+	slices.Sort(names)
 	return total, names
 }

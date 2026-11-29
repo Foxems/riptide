@@ -15,10 +15,9 @@ func TestSafeDelta(t *testing.T) {
 	}{
 		{"normal increase", 1000, 2500, 1500},
 		{"no change", 500, 500, 0},
-		{"uint32 wraparound", math.MaxUint32 - 99, 50, 150},
-		{"implausible jump ignored", 10, (1 << 30) + 100, 0},
+		{"large delayed sample", 10, (1 << 34) + 100, (1 << 34) + 90},
+		{"decrease near 32-bit boundary", math.MaxUint32 - 99, 50, 0},
 		{"64-bit reset ignored", (1 << 40) + 500, 100, 0},
-		{"32-bit reset ignored", 5000, 100, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -34,7 +33,14 @@ func TestRunMonitorStreamsSamples(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
 	defer cancel()
 
-	go RunMonitor(ctx, p, 50*time.Millisecond)
+	first := true
+	go runMonitor(ctx, p, 50*time.Millisecond, func(context.Context) (map[string]ifaceCounters, []string) {
+		if first {
+			first = false
+			return map[string]ifaceCounters{"eth0": {rx: 100}}, []string{"eth0"}
+		}
+		return map[string]ifaceCounters{}, nil
+	})
 
 	var gotConnected bool
 	var samples int
@@ -44,7 +50,10 @@ func TestRunMonitorStreamsSamples(t *testing.T) {
 			if ph == PhaseConnected {
 				gotConnected = true
 			}
-		case <-p.Samples:
+		case s := <-p.Samples:
+			if !s.Unavailable || p.GetServerName() == "eth0" {
+				t.Fatal("stale interface reported")
+			}
 			samples++
 		case <-ctx.Done():
 			if !gotConnected {

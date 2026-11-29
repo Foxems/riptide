@@ -60,27 +60,28 @@ type mibUDP6RowOwnerPID struct {
 	dwOwningPid    uint32
 }
 
-func collectActiveProcs(_ context.Context, out map[string]int) {
+func collectActiveProcs(ctx context.Context, out map[string]int) {
 	pidCache := map[uint32]string{}
 
-	collectTable(procGetTcp, afInet, tcpTableOwnerPidAll, unsafe.Sizeof(mibTCPRowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
+	collectTable(ctx, procGetTcp, afInet, tcpTableOwnerPidAll, unsafe.Sizeof(mibTCPRowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
 		return (*mibTCPRowOwnerPID)(ptr).dwOwningPid
 	}, out, pidCache)
 
-	collectTable(procGetTcp, afInet6, tcpTableOwnerPidAll, unsafe.Sizeof(mibTCP6RowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
+	collectTable(ctx, procGetTcp, afInet6, tcpTableOwnerPidAll, unsafe.Sizeof(mibTCP6RowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
 		return (*mibTCP6RowOwnerPID)(ptr).dwOwningPid
 	}, out, pidCache)
 
-	collectTable(procGetUdp, afInet, udpTableOwnerPid, unsafe.Sizeof(mibUDPRowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
+	collectTable(ctx, procGetUdp, afInet, udpTableOwnerPid, unsafe.Sizeof(mibUDPRowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
 		return (*mibUDPRowOwnerPID)(ptr).dwOwningPid
 	}, out, pidCache)
 
-	collectTable(procGetUdp, afInet6, udpTableOwnerPid, unsafe.Sizeof(mibUDP6RowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
+	collectTable(ctx, procGetUdp, afInet6, udpTableOwnerPid, unsafe.Sizeof(mibUDP6RowOwnerPID{}), func(ptr unsafe.Pointer) uint32 {
 		return (*mibUDP6RowOwnerPID)(ptr).dwOwningPid
 	}, out, pidCache)
 }
 
 func collectTable(
+	ctx context.Context,
 	proc *syscall.LazyProc,
 	af uint32,
 	tableClass uint32,
@@ -92,6 +93,9 @@ func collectTable(
 	size := uint32(16 * 1024)
 	var buf []byte
 	for range 3 {
+		if ctx.Err() != nil {
+			return
+		}
 		buf = make([]byte, size)
 		r, _, _ := proc.Call(
 			uintptr(unsafe.Pointer(&buf[0])),
@@ -120,6 +124,9 @@ func collectTable(
 
 	base := unsafe.Add(unsafe.Pointer(&buf[0]), headerSize)
 	for i := range numEntries {
+		if ctx.Err() != nil {
+			return
+		}
 		pid := pidOf(unsafe.Add(base, uintptr(i)*rowSize))
 		if pid == 0 || pid == 4 {
 			continue

@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"math"
 	"strings"
 	"time"
 )
@@ -15,12 +14,19 @@ type ifaceCounters struct {
 // RunMonitor streams live OS network interface throughput without generating
 // any traffic. Cumulative session rx/tx bytes are reported in Sample.Bytes.
 func RunMonitor(ctx context.Context, p *Progress, interval time.Duration) {
+	runMonitor(ctx, p, interval, readInterfaceCounters)
+}
+
+func runMonitor(ctx context.Context, p *Progress, interval time.Duration, read func(context.Context) (map[string]ifaceCounters, []string)) {
 	if interval <= 0 {
 		interval = sampleInterval
 	}
 
-	prev, names := readInterfaceCounters()
-	p.SetServerName(formatAdapterNames(names))
+	if ctx.Err() != nil {
+		return
+	}
+	prev, names := read(ctx)
+	p.SetServerName(formatAdapterNames(names, len(prev)))
 	sendPhase(p, PhaseConnected)
 
 	ticker := time.NewTicker(interval)
@@ -33,78 +39,65 @@ func RunMonitor(ctx context.Context, p *Progress, interval time.Duration) {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
+		case <-ticker.C:
+			cur, names := read(ctx)
+			now := time.Now()
 			elapsed := now.Sub(last).Seconds()
 			last = now
 			if elapsed <= 0 {
 				continue
 			}
 
-			cur, names := readInterfaceCounters()
-			if len(names) > 0 {
-				p.SetServerName(formatAdapterNames(names))
-			}
+			p.SetServerName(formatAdapterNames(names, len(cur)))
 
 			var rxDelta, txDelta uint64
 			for id, c := range cur {
 				base, ok := prev[id]
 				if !ok {
-					prev[id] = c
 					continue
 				}
 				rxDelta += safeDelta(base.rx, c.rx)
 				txDelta += safeDelta(base.tx, c.tx)
-				prev[id] = c
 			}
-			// Drop disappeared interfaces so a re-appearing one re-seeds cleanly.
-			for id := range prev {
-				if _, ok := cur[id]; !ok {
-					delete(prev, id)
-				}
-			}
+			// Disappeared interfaces, including an unavailable snapshot,
+			// reseed rather than producing a jump when they return.
+			prev = cur
 
 			sessionRx += rxDelta
 			sessionTx += txDelta
 
 			sendSample(p.Samples, Sample{
-				Phase: PhaseDownload,
-				Bytes: sessionRx,
-				Rate:  float64(rxDelta) / elapsed,
-				At:    now,
+				Phase:       PhaseDownload,
+				Bytes:       sessionRx,
+				Rate:        float64(rxDelta) / elapsed,
+				Unavailable: len(cur) == 0,
+				At:          now,
 			})
 			sendSample(p.Samples, Sample{
-				Phase: PhaseUpload,
-				Bytes: sessionTx,
-				Rate:  float64(txDelta) / elapsed,
-				At:    now,
+				Phase:       PhaseUpload,
+				Bytes:       sessionTx,
+				Rate:        float64(txDelta) / elapsed,
+				Unavailable: len(cur) == 0,
+				At:          now,
 			})
 		}
 	}
 }
 
-func formatAdapterNames(names []string) string {
-	if len(names) == 0 {
-		return "no active interfaces"
+func formatAdapterNames(names []string, count int) string {
+	if count == 0 {
+		return "interface counters unavailable"
 	}
-	return strings.Join(names, ", ")
+	if s := cleanLabel(strings.Join(names, ", ")); strings.TrimSpace(s) != "" {
+		return s
+	}
+	return "unnamed network interface"
 }
 
-// safeDelta computes c2 - c1, handling 32-bit wraparound (Windows MIB_IFROW)
-// and discarding implausible single-tick jumps caused by interface resets.
+// All providers read 64-bit octets. A decrease is a reset, not a wrap.
 func safeDelta(c1, c2 uint64) uint64 {
-	const resetThreshold = 1 << 30 // 1 GiB in a single tick
 	if c2 >= c1 {
-		d := c2 - c1
-		if d > resetThreshold {
-			return 0
-		}
-		return d
-	}
-	if c1 <= math.MaxUint32 && c2 <= math.MaxUint32 {
-		d := uint64(^uint32(0)-uint32(c1)) + c2 + 1
-		if d <= resetThreshold {
-			return d
-		}
+		return c2 - c1
 	}
 	return 0
 }

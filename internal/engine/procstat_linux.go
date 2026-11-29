@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"bufio"
 	"context"
 	"os"
 	"path/filepath"
@@ -13,7 +14,7 @@ import (
 func collectActiveProcs(ctx context.Context, out map[string]int) {
 	inodes := map[string]int{}
 	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"} {
-		collectSocketInodes(path, inodes)
+		collectSocketInodes(ctx, path, inodes)
 	}
 	if len(inodes) == 0 {
 		return
@@ -40,6 +41,9 @@ func collectActiveProcs(ctx context.Context, out map[string]int) {
 		}
 		var count int
 		for _, fd := range fds {
+			if ctx.Err() != nil {
+				return
+			}
 			target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
 			if err != nil {
 				continue
@@ -60,16 +64,19 @@ func collectActiveProcs(ctx context.Context, out map[string]int) {
 	}
 }
 
-func collectSocketInodes(path string, dst map[string]int) {
-	data, err := os.ReadFile(path)
+func collectSocketInodes(ctx context.Context, path string, dst map[string]int) {
+	f, err := os.Open(path)
 	if err != nil {
 		return
 	}
-	for i, line := range strings.Split(string(data), "\n") {
-		if i == 0 {
-			continue
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Scan() // column header
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return
 		}
-		fields := strings.Fields(line)
+		fields := strings.Fields(scanner.Text())
 		if len(fields) < 10 {
 			continue
 		}

@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -11,11 +12,11 @@ import (
 	"time"
 )
 
-func readInterfaceCounters() (map[string]ifaceCounters, []string) {
+func readInterfaceCounters(parent context.Context) (map[string]ifaceCounters, []string) {
 	total := map[string]ifaceCounters{}
 	var names []string
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, 2500*time.Millisecond)
 	defer cancel()
 
 	out, err := exec.CommandContext(ctx, "netstat", "-ib", "-n").Output()
@@ -23,11 +24,11 @@ func readInterfaceCounters() (map[string]ifaceCounters, []string) {
 		return total, names
 	}
 
-	return parseNetstatDarwin(string(out))
+	return parseNetstatDarwin(string(out), os.Getenv("RIPTIDE_INTERFACE"))
 }
 
 // parseNetstatDarwin extracts per-interface <Link#...> rx/tx byte counters.
-func parseNetstatDarwin(raw string) (map[string]ifaceCounters, []string) {
+func parseNetstatDarwin(raw, selected string) (map[string]ifaceCounters, []string) {
 	total := map[string]ifaceCounters{}
 	var names []string
 
@@ -40,9 +41,21 @@ func parseNetstatDarwin(raw string) (map[string]ifaceCounters, []string) {
 			continue
 		}
 
-		iface := strings.TrimSuffix(fields[0], "*")
-		if iface == "lo0" || strings.HasPrefix(iface, "lo") {
+		iface := fields[0]
+		if strings.HasSuffix(iface, "*") { // netstat marks down interfaces
 			continue
+		}
+		if selected != "" {
+			if selected != iface {
+				continue
+			}
+		} else {
+			// macOS presents ordinary Wi-Fi/Ethernet ports as enN. Avoid
+			// summing logical layers such as utun, bridge, vlan and awdl.
+			suffix, ok := strings.CutPrefix(iface, "en")
+			if !ok || suffix == "" || strings.Trim(suffix, "0123456789") != "" {
+				continue
+			}
 		}
 
 		var ibStr, obStr string
@@ -57,10 +70,11 @@ func parseNetstatDarwin(raw string) (map[string]ifaceCounters, []string) {
 		if err1 != nil || err2 != nil {
 			continue
 		}
-		if _, seen := total[iface]; !seen {
+		key := fields[2] // kernel link index, not the display name
+		if _, seen := total[key]; !seen {
 			names = append(names, iface)
 		}
-		total[iface] = ifaceCounters{rx: ibytes, tx: obytes}
+		total[key] = ifaceCounters{rx: ibytes, tx: obytes}
 	}
 
 	slices.Sort(names)
