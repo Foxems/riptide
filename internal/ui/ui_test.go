@@ -261,7 +261,7 @@ func TestDisplayAndBrowserBoundaries(t *testing.T) {
 	if allowedLink("https://example.org/") || hyperlink("not a project URL", "label") != "label" {
 		t.Fatal("untrusted clickable link")
 	}
-	if !allowedLink(aboutGitHubURL) || !allowedLink(aboutBMCURL) {
+	if !allowedLink(aboutGitHubURL) {
 		t.Fatal("missing trusted link")
 	}
 	if got := plainText("one\ntwo\tthree"); got != "onetwothree" {

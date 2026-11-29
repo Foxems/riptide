@@ -8,7 +8,7 @@ import (
 	"github.com/Foxemsx/riptide/internal/update"
 )
 
-func allowedLink(s string) bool { return update.IsProjectURL(s) || s == aboutBMCURL }
+func allowedLink(s string) bool { return update.IsProjectURL(s) }
 
 type browserDone struct {
 	owner any

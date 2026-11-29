@@ -22,10 +22,7 @@ const (
 	focusAbout
 )
 
-const (
-	aboutGitHubURL = "https://github.com/Foxems/riptide"
-	aboutBMCURL    = "https://buymeacoffee.com/foxemsx"
-)
+const aboutGitHubURL = "https://github.com/Foxems/riptide"
 
 type themeChangedMsg struct {
 	owner *settingsModel
@@ -56,8 +53,6 @@ type settingsModel struct {
 	dbPath   string
 	runCount int
 	avg      db.Averages
-
-	aboutCursor int // 1 = GitHub, 2 = Buy me a coffee
 }
 
 func newSettingsModel(theme apptheme.Theme, compact bool, store *db.Store, version string) *settingsModel {
@@ -80,15 +75,14 @@ func newSettingsModel(theme apptheme.Theme, compact bool, store *db.Store, versi
 	}
 
 	m := &settingsModel{
-		theme:       theme,
-		compact:     compact,
-		store:       store,
-		version:     version,
-		search:      ti,
-		focus:       focusThemes,
-		themeNames:  names,
-		themeIdx:    idx,
-		aboutCursor: 1,
+		theme:      theme,
+		compact:    compact,
+		store:      store,
+		version:    version,
+		search:     ti,
+		focus:      focusThemes,
+		themeNames: names,
+		themeIdx:   idx,
 	}
 	m.refreshStats()
 	m.styleSearch()
@@ -174,7 +168,7 @@ func (m *settingsModel) isSectionQuery() bool {
 	return tokenMatch(q, "theme", "themes", "color", "palette", "look",
 		"reset", "database", "db", "wipe", "clear", "history", "runs", "data",
 		"uninstall", "remove", "install", "linux", "macos", "windows", "manual",
-		"about", "support", "donate", "coffee", "github", "version", "info")
+		"about", "github", "version", "info")
 }
 
 func (m *settingsModel) showThemes() bool {
@@ -183,8 +177,8 @@ func (m *settingsModel) showThemes() bool {
 		return true
 	}
 	return len(m.filtered) > 0 && !tokenMatch(q, "reset", "database", "db", "wipe", "clear",
-		"uninstall", "remove", "install", "linux", "macos", "windows", "about", "support",
-		"donate", "coffee", "github", "info")
+		"uninstall", "remove", "install", "linux", "macos", "windows", "about",
+		"github", "info")
 }
 
 func (m *settingsModel) showReset() bool {
@@ -200,7 +194,7 @@ func (m *settingsModel) showAbout() bool {
 	if q == "" {
 		return true
 	}
-	return tokenMatch(q, "about", "support", "donate", "coffee", "github", "version", "info", "buymeacoffee", "star")
+	return tokenMatch(q, "about", "github", "version", "info", "star")
 }
 
 func (m *settingsModel) themeList() []int {
@@ -220,7 +214,7 @@ func (m *settingsModel) jumpFromSearch() tea.Cmd {
 	m.search.Blur()
 
 	if q != "" && len(m.filtered) > 0 && !tokenMatch(q, "theme", "themes", "reset", "database",
-		"uninstall", "remove", "install", "about", "support", "donate", "coffee", "github") {
+		"uninstall", "remove", "install", "about", "github") {
 		m.themeIdx = m.filtered[0]
 		m.focus = focusThemes
 		return m.applyThemeCmd()
@@ -336,18 +330,12 @@ func (m *settingsModel) Update(msg tea.Msg) tea.Cmd {
 		case "right", "l":
 			m.focus = m.nextTab(m.focus)
 		case "down", "j":
-			switch m.focus {
-			case focusThemes:
+			if m.focus == focusThemes {
 				m.moveTheme(1)
-			case focusAbout:
-				m.aboutCursor = 2
 			}
 		case "up", "k":
-			switch m.focus {
-			case focusThemes:
+			if m.focus == focusThemes {
 				m.moveTheme(-1)
-			case focusAbout:
-				m.aboutCursor = 1
 			}
 		case "enter", " ":
 			switch m.focus {
@@ -357,7 +345,7 @@ func (m *settingsModel) Update(msg tea.Msg) tea.Cmd {
 				m.confirmReset = true
 				m.resetCursor = 0
 			case focusAbout:
-				return m.openAboutCmd(m.aboutCursor)
+				return m.openGitHubCmd()
 			}
 		case "1":
 			if m.showThemes() {
@@ -378,14 +366,7 @@ func (m *settingsModel) Update(msg tea.Msg) tea.Cmd {
 		case "g":
 			if m.showAbout() {
 				m.focus = focusAbout
-				m.aboutCursor = 1
-				return m.openAboutCmd(1)
-			}
-		case "b":
-			if m.showAbout() {
-				m.focus = focusAbout
-				m.aboutCursor = 2
-				return m.openAboutCmd(2)
+				return m.openGitHubCmd()
 			}
 		case "r":
 			if m.showReset() {
@@ -1019,8 +1000,7 @@ func (m *settingsModel) viewAbout(w int) string {
 		return s
 	}
 
-	ghBtn := m.aboutLinkButton(1, "GitHub  ★ star repository", aboutGitHubURL, m.theme.AccentDL)
-	bmcBtn := m.aboutLinkButton(2, "Buy me a coffee  ☕", aboutBMCURL, m.theme.AccentUL)
+	ghBtn := m.aboutLinkButton("GitHub  ★ star repository", aboutGitHubURL, m.theme.AccentDL)
 
 	lines := []string{
 		fillLine(innerW, bg, chip(m.theme.AccentLat, ink, "About Riptide")),
@@ -1029,9 +1009,8 @@ func (m *settingsModel) viewAbout(w int) string {
 		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("License  "), fg(m.theme.Foreground, false).Render("MIT · Free & open source")),
 		fillLine(innerW, bg, ""),
 		fillLine(innerW, bg, ghBtn),
-		fillLine(innerW, bg, bmcBtn),
 		fillLine(innerW, bg, ""),
-		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("↑↓ choose  ·  enter open  ·  g github  ·  b coffee")),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("enter / g open github")),
 	}
 
 	return lipgloss.NewStyle().
@@ -1043,12 +1022,11 @@ func (m *settingsModel) viewAbout(w int) string {
 		Render(strings.Join(lines, "\n"))
 }
 
-func (m *settingsModel) aboutLinkButton(slot int, label, url string, accent lipgloss.Color) string {
+func (m *settingsModel) aboutLinkButton(label, url string, accent lipgloss.Color) string {
 	bg := m.theme.Surface()
 	ink := m.theme.InkColor()
-	active := m.focus == focusAbout && m.aboutCursor == slot
 	var btn string
-	if active {
+	if m.focus == focusAbout {
 		btn = chip(accent, ink, "▸ "+label)
 	} else {
 		btn = subtleChip(bg, accent, "  "+label)
@@ -1056,13 +1034,9 @@ func (m *settingsModel) aboutLinkButton(slot int, label, url string, accent lipg
 	return hyperlink(url, btn)
 }
 
-func (m *settingsModel) openAboutCmd(slot int) tea.Cmd {
-	url := aboutBMCURL
-	if slot == 1 {
-		url = aboutGitHubURL
-	}
+func (m *settingsModel) openGitHubCmd() tea.Cmd {
 	return func() tea.Msg {
-		return browserDone{m, openURL(url)}
+		return browserDone{m, openURL(aboutGitHubURL)}
 	}
 }
 
