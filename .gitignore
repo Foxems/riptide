@@ -1,10 +1,10 @@
 # Local tooling
 mcps/
 
-# Binaries
-riptide
-riptide.exe
-riptide~
+# Root binaries only (avoid ignoring cmd/riptide/)
+/riptide
+/riptide.exe
+/riptide~
 *.exe
 
 # Release output
