@@ -469,82 +469,13 @@ func gradeActivity(theme apptheme.Theme, dl, ul, ping float64, kind string) (str
 	return "—", theme.Muted
 }
 
-// short is a compact unit label for tight column headers.
-func (u unitMode) short() string {
-	switch u {
-	case unitKB:
-		return "KB"
-	case unitMB:
-		return "MB"
-	case unitGB:
-		return "GB"
-	default:
-		return "Mb"
-	}
-}
-
 // fmtSpeedUnit formats a Mbps value under the active unitMode for history rows.
 func fmtSpeedUnit(mbps float64, u unitMode) string {
-	if mbps <= 0 {
-		return "—"
-	}
-	switch u {
-	case unitKB:
-		// 1 Mbps = 125 KB/s
-		v := mbps * 125
-		if v >= 10000 {
-			return fmt.Sprintf("%.0fk", v/1000)
-		}
-		if v >= 100 {
-			return fmt.Sprintf("%.0f", v)
-		}
-		return fmt.Sprintf("%.0f", v)
-	case unitMB:
-		// 1 Mbps = 0.125 MB/s
-		v := mbps * 0.125
-		if v >= 100 {
-			return fmt.Sprintf("%.0f", v)
-		}
-		if v >= 10 {
-			return fmt.Sprintf("%.1f", v)
-		}
-		return fmt.Sprintf("%.2f", v)
-	case unitGB:
-		v := mbps * 0.000125
-		if v >= 1 {
-			return fmt.Sprintf("%.2f", v)
-		}
-		return fmt.Sprintf("%.3f", v)
-	default:
-		// Mbps / Gbps auto
-		if mbps >= 1000 {
-			return fmt.Sprintf("%.1fG", mbps/1000)
-		}
-		if mbps >= 100 {
-			return fmt.Sprintf("%.0f", mbps)
-		}
-		return fmt.Sprintf("%.1f", mbps)
-	}
+	return u.formatCompact(mbps)
 }
 
 func fmtMbpsShort(mbps float64) string {
 	return fmtSpeedUnit(mbps, unitAuto)
-}
-
-func padRight(s string, w int) string {
-	vis := lipgloss.Width(s)
-	if vis >= w {
-		return truncate(s, w)
-	}
-	return s + strings.Repeat(" ", w-vis)
-}
-
-func padLeft(s string, w int) string {
-	vis := lipgloss.Width(s)
-	if vis >= w {
-		return truncate(s, w)
-	}
-	return strings.Repeat(" ", w-vis) + s
 }
 
 // --- save name modal -----------------------------------------------------

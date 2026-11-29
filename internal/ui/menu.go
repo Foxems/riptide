@@ -664,26 +664,6 @@ func (m *menuModel) renderUpdateChip() string {
 		Render(body)
 }
 
-func displayVer(v string) string {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return "dev"
-	}
-	if !strings.HasPrefix(v, "v") && v != "dev" {
-		return "v" + v
-	}
-	return v
-}
-
-// hyperlink wraps text in an OSC 8 terminal hyperlink (clickable in modern terminals).
-func hyperlink(url, text string) string {
-	if url == "" {
-		return text
-	}
-	// OSC 8 ; ; url ST  text  OSC 8 ; ; ST
-	return "\x1b]8;;" + url + "\x1b\\" + text + "\x1b]8;;\x1b\\"
-}
-
 func (m *menuModel) renderBox(i int, it menuItem, cardWidth int) string {
 	selected := i == m.cursor || (m.hovered >= 0 && i == m.hovered)
 
