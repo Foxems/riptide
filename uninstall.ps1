@@ -1,98 +1,64 @@
-# Riptide uninstaller for Windows (PowerShell 5.1+).
-# Usage:
-#   irm https://raw.githubusercontent.com/Foxemsx/riptide/main/uninstall.ps1 | iex
-#   .\uninstall.ps1 [-Purge] [-Yes]
-
 [CmdletBinding()]
-param(
-    [switch]$Purge,
-    [switch]$Yes
-)
-
-$ErrorActionPreference = "Stop"
-
-function Write-Step([string]$Msg) { Write-Host "==> " -ForegroundColor Cyan -NoNewline; Write-Host $Msg }
-function Write-Ok([string]$Msg)   { Write-Host "[ok] " -ForegroundColor Green -NoNewline; Write-Host $Msg }
-
-$defaultDir = Join-Path $env:LOCALAPPDATA "riptide\bin"
-$candidates = New-Object System.Collections.Generic.List[string]
-
-$cmd = Get-Command riptide -ErrorAction SilentlyContinue
-if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) {
-    $candidates.Add($cmd.Source)
-}
-foreach ($p in @(
-    (Join-Path $defaultDir "riptide.exe"),
-    (Join-Path $env:USERPROFILE "go\bin\riptide.exe")
-)) {
-    if ((Test-Path $p) -and -not ($candidates -contains $p)) {
-        $candidates.Add($p)
+param([string]$InstallDir = $env:RIPTIDE_INSTALL_DIR, [switch]$Purge, [switch]$Yes)
+$ErrorActionPreference = 'Stop'
+function Check-Plain([string]$Path) {
+    for ($p = $Path; $p; $p = [IO.Path]::GetDirectoryName($p)) {
+        $item = Get-Item -Force -LiteralPath $p -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Refusing reparse point: $p" }
     }
 }
-
-$dataDir = Join-Path $env:APPDATA "riptide"
-
-Write-Host ""
-Write-Host "riptide uninstaller" -ForegroundColor Cyan
-Write-Host ""
-
-if ($candidates.Count -eq 0 -and -not (Test-Path $dataDir)) {
-    Write-Step "riptide does not appear to be installed."
-    exit 0
-}
-
-if ($candidates.Count -gt 0) {
-    Write-Host "Binaries to remove:"
-    foreach ($b in $candidates) { Write-Host "  - $b" }
-}
-if ($Purge -and (Test-Path $dataDir)) {
-    Write-Host "Config and history to remove:"
-    Write-Host "  - $dataDir"
-}
-Write-Host ""
-
-if (-not $Yes) {
-    $ans = Read-Host "Proceed with uninstall? [y/N]"
-    if ($ans -notin @("y", "Y", "yes", "YES")) {
-        Write-Step "Uninstall cancelled."
-        exit 0
+$cfg = Join-Path $env:APPDATA 'riptide'
+$receipt = Join-Path $cfg 'install.json'
+Check-Plain $receipt
+$r = $null
+if ([IO.File]::Exists($receipt)) {
+    if ((Get-Item -LiteralPath $receipt).Length -gt 16384) { throw 'Oversized receipt' }
+    $r = [IO.File]::ReadAllText($receipt) | ConvertFrom-Json
+    if ($r.dir -isnot [string] -or $r.dir -notmatch '^[A-Za-z]:\\' -or $r.dir -match '[;%\x00-\x1f]' -or
+        [IO.Path]::GetFullPath($r.dir) -cne $r.dir -or $r.digest -isnot [string] -or $r.digest -notmatch '\A[0-9a-f]{64}\z' -or $r.pathAdded -isnot [bool]) { throw 'Invalid installer receipt' }
+    if ($null -ne $r.previousDigest -and ($r.previousDigest -isnot [string] -or $r.previousDigest -notmatch '\A[a-f0-9]{64}\z')) { throw 'Invalid previous digest' }
+    if ($null -ne $r.pathPending -and ($r.pathPending -isnot [bool] -or $r.pathAdded)) { throw 'Invalid PATH transaction state' }
+    if ($r.pathPending) { Write-Warning "Interrupted PATH change: inspect $($r.dir) manually. Not editing user PATH." }
+    if ($InstallDir -and [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') -ne $r.dir) { throw '-InstallDir does not match receipt' }
+    $dest = Join-Path $r.dir 'riptide.exe'
+    Check-Plain $dest
+    if (Test-Path -LiteralPath $dest) {
+        $observed = (Get-FileHash -LiteralPath $dest).Hash
+        if (!$observed -or ($observed -ne $r.digest -and $observed -ne $r.previousDigest)) { throw 'Installed binary changed; inspect before uninstalling' }
     }
+    Write-Host "Installer-owned binary: $dest"
+} else {
+    Write-Host 'No receipt. Use your package manager or remove a manual/Go install yourself.'
+    if (!$Purge) { throw 'No installer-owned binary' }
 }
-
-foreach ($b in $candidates) {
-    Remove-Item -Path $b -Force
-    Write-Ok "Removed $b"
+if ($Purge) { Write-Host "Remove riptide.db and SQLite sidecars from $cfg" }
+if (!$Yes) {
+    if ([Console]::IsInputRedirected) { throw 'Noninteractive uninstall requires -Yes' }
+    if ((Read-Host 'Proceed? [y/N]') -notin @('y','yes')) { return }
 }
-
-$installRoot = Join-Path $env:LOCALAPPDATA "riptide"
-if ((Test-Path $defaultDir) -and ((Get-ChildItem $defaultDir -Force | Measure-Object).Count -eq 0)) {
-    Remove-Item -Path $defaultDir -Force
-}
-if ((Test-Path $installRoot) -and ((Get-ChildItem $installRoot -Force | Measure-Object).Count -eq 0)) {
-    Remove-Item -Path $installRoot -Force
-}
-
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($userPath) {
-    $entries = $userPath -split ';' | Where-Object { $_ -ne '' -and $_ -ne $defaultDir }
-    $cleaned = $entries -join ';'
-    if ($cleaned -ne $userPath) {
-        [Environment]::SetEnvironmentVariable("Path", $cleaned, "User")
-        Write-Ok "Removed $defaultDir from user PATH"
+if ($r) {
+    if ($r.pathAdded) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        if ($key) {
+            try {
+                $raw = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+                $entries = @($raw -split ';')
+                if (@($entries | Where-Object { $_ -ceq $r.dir }).Count -eq 1) {
+                    $value = @($entries | Where-Object { $_ -cne $r.dir }) -join ';'
+                    $key.SetValue('Path', $value, $key.GetValueKind('Path'))
+                }
+            } finally { $key.Dispose() }
+        }
     }
+    [IO.File]::Delete($dest)
+    [IO.File]::Delete($receipt)
 }
-
-if ($Purge) {
-    if (Test-Path $dataDir) {
-        Remove-Item -Path $dataDir -Recurse -Force
-        Write-Ok "Removed config and database ($dataDir)"
+if ($Purge -and [IO.Directory]::Exists($cfg)) {
+    foreach ($suffix in '', '-wal', '-shm', '-journal') {
+        $file = Join-Path $cfg "riptide.db$suffix"
+        Check-Plain $file
+        [IO.File]::Delete($file)
     }
-} elseif (Test-Path $dataDir) {
-    Write-Host ""
-    Write-Host "Kept config and history at: $dataDir" -ForegroundColor DarkGray
-    Write-Host "Re-run with -Purge to remove saved data as well." -ForegroundColor DarkGray
+    if (![IO.Directory]::GetFileSystemEntries($cfg).Count) { [IO.Directory]::Delete($cfg) }
 }
-
-Write-Host ""
-Write-Ok "riptide uninstalled."
-Write-Host ""
+Write-Host 'Done.'

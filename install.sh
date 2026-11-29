@@ -1,254 +1,195 @@
 #!/usr/bin/env sh
-# Riptide installer for Linux and macOS.
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Foxemsx/riptide/main/install.sh | sh
-#   sh install.sh [--version vX.Y.Z] [--dir /path/to/bin] [--from-source] [--no-path]
-
+# Standalone Linux/macOS installer. Never source the receipt as shell code.
+main() {
 set -eu
-
-REPO="Foxemsx/riptide"
-BIN_NAME="riptide"
-INSTALL_DIR="${RIPTIDE_INSTALL_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}"
-VERSION="${RIPTIDE_VERSION:-}"
-FROM_SOURCE=0
-MODIFY_PATH=1
-
-# Formatting helpers (disabled when NO_COLOR is set or stdout is not a TTY).
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-  C_RESET="$(printf '\033[0m')"
-  C_BOLD="$(printf '\033[1m')"
-  C_CYAN="$(printf '\033[36m')"
-  C_GREEN="$(printf '\033[32m')"
-  C_YELLOW="$(printf '\033[33m')"
-  C_RED="$(printf '\033[31m')"
-  C_DIM="$(printf '\033[2m')"
-else
-  C_RESET="" C_BOLD="" C_CYAN="" C_GREEN="" C_YELLOW="" C_RED="" C_DIM=""
-fi
-
-info() { printf '%s==>%s %s\n' "$C_CYAN$C_BOLD" "$C_RESET" "$*"; }
-ok()   { printf '%s✓%s %s\n' "$C_GREEN$C_BOLD" "$C_RESET" "$*"; }
-warn() { printf '%s!%s %s\n' "$C_YELLOW$C_BOLD" "$C_RESET" "$*" >&2; }
-die()  { printf '%s✕%s %s\n' "$C_RED$C_BOLD" "$C_RESET" "$*" >&2; exit 1; }
-
-usage() {
-  cat <<'EOF'
-Install riptide on Linux or macOS.
-
-Usage:
-  install.sh [options]
-
-Options:
-  --version <tag>   Install a specific release tag (e.g. v2.0.0)
-  --dir <path>      Install directory (default: ~/.local/bin)
-  --from-source     Build from source using a local Go toolchain
-  --no-path         Do not modify shell profile files
-  -h, --help        Show this help message
-EOF
-}
-
+umask 077
+repo=Foxems/riptide
+dir=${RIPTIDE_INSTALL_DIR:-${XDG_BIN_HOME:-"$HOME/.local/bin"}}
+version=${RIPTIDE_VERSION:-}
+source_build=0
+edit_path=1
+die() { printf 'riptide: %s\n' "$*" >&2; exit 1; }
+case $HOME in /|/*/../*|*/..) die "invalid HOME";; /*) ;; *) die "HOME must be absolute";; esac
 while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --version)
-      [ "$#" -ge 2 ] || die "--version requires an argument"
-      VERSION="$2"
-      shift 2
-      ;;
-    --dir)
-      [ "$#" -ge 2 ] || die "--dir requires an argument"
-      INSTALL_DIR="$2"
-      shift 2
-      ;;
-    --from-source)
-      FROM_SOURCE=1
-      shift
-      ;;
-    --no-path)
-      MODIFY_PATH=0
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      die "Unknown option: $1 (run with --help for usage)"
-      ;;
+  case $1 in
+    --dir) dir=${2:?--dir requires an absolute directory}; shift 2;;
+    --version) version=${2:?--version requires a tag}; shift 2;;
+    --from-source) source_build=1; shift;;
+    --no-path) edit_path=0; shift;;
+    -h|--help) echo "install.sh [--version TAG] [--dir ABSOLUTE_DIR] [--from-source] [--no-path]"; exit;;
+    *) die "unknown option: $1";;
   esac
 done
-
-need_cmd() {
-  command -v "$1" >/dev/null 2>&1 || die "Required command '$1' was not found on PATH."
+case $(uname -s) in
+  Linux) os=linux; case ${XDG_CONFIG_HOME:-} in /*) base=$XDG_CONFIG_HOME;; *) base=$HOME/.config;; esac;;
+  Darwin) os=darwin; base="$HOME/Library/Application Support";;
+  *) die "unsupported OS";;
+esac
+case $(uname -m) in amd64|x86_64) arch=amd64;; arm64|aarch64) arch=arm64;; *) die "unsupported architecture";; esac
+cfg=$base/riptide
+receipt=$cfg/install.receipt
+case $dir in /*) ;; *) die "--dir must be absolute";; esac
+valid_dir() {
+  # Deliberately narrow: this literal may also become part of shell/fish syntax.
+  case $1 in *[!a-zA-Z0-9./_\ +-]*|/|*/../*|*/..) die "unsupported install directory";; esac
 }
-
-detect_os() {
-  case "$(uname -s)" in
-    Linux)  printf 'linux' ;;
-    Darwin) printf 'darwin' ;;
-    *)      die "Unsupported OS: $(uname -s). Use install.ps1 on Windows." ;;
+valid_dir "$dir"
+valid_tag() { case $1 in ''|.|..|*[!a-zA-Z0-9._+-]*) die "invalid version";; esac; }
+[ -z "$version" ] || valid_tag "$version"
+digest() {
+  if command -v sha256sum >/dev/null; then sum=$(sha256sum < "$1")
+  elif command -v shasum >/dev/null; then sum=$(shasum -a 256 < "$1")
+  else die "SHA-256 tool required"; fi || die "SHA-256 failed"
+  sum=${sum%% *}
+  case $sum in *[!0-9a-f]*) die "invalid SHA-256 output";; esac
+  [ "${#sum}" = 64 ] || die "invalid SHA-256 output"
+  printf '%s\n' "$sum"
+}
+[ ! -L "$cfg" ] && [ ! -L "$receipt" ] || die "refusing symlinked install state"
+mkdir -p "$dir" "$cfg"
+private_state() {
+  # GNU and BSD stat. Never trust a receipt writable by another account.
+  meta=$(stat -c '%u %a' "$1" 2>/dev/null || stat -f '%u %Lp' "$1") || die "cannot inspect install state"
+  [ "${meta%% *}" = "$(id -u)" ] || die "foreign install state"
+  case ${meta#* } in *[2367]?|*[2367]) die "insecure install state permissions";; esac
+}
+private_state "$cfg"
+[ ! -e "$receipt" ] || private_state "$receipt"
+dir=$(CDPATH='' cd -P "$dir" && pwd -P)
+valid_dir "$dir"
+dest=$dir/riptide
+profile=none
+expected='' previous='' observed=''
+valid_digest() {
+  case $1 in *[!0-9a-f]*) die "invalid receipt digest";; esac
+  [ "${#1}" = 64 ] || die "invalid receipt digest"
+}
+if [ -e "$receipt" ]; then
+  [ -f "$receipt" ] || die "invalid receipt"
+  [ "$(wc -c < "$receipt")" -le 16384 ] || die "oversized receipt"
+  lines=$(wc -l < "$receipt")
+  if [ "$lines" -eq 4 ]; then
+    previous=$(sed -n '4p' "$receipt")
+    valid_digest "$previous"
+  elif [ "$lines" -ne 3 ]; then die "invalid receipt"; fi
+  [ "$(sed -n '1p' "$receipt")" = "$dir" ] || die "uninstall the previous directory first"
+  expected=$(sed -n '2p' "$receipt")
+  valid_digest "$expected"
+  profile=$(sed -n '3p' "$receipt")
+  case ${profile#pending:} in none|.bashrc|.bash_profile|.zshrc|.profile|.config/fish/conf.d/riptide.fish) ;; *) die "invalid profile receipt";; esac
+  case $profile in pending:*)
+    printf 'Interrupted profile update: inspect %s/%s. Leaving existing lines alone.\n' "$HOME" "${profile#pending:}" >&2
+    profile=none;;
   esac
+fi
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  [ -f "$receipt" ] && [ -f "$dest" ] && [ ! -L "$dest" ] || die "refusing to replace an unowned install"
+  observed=$(digest "$dest")
+  [ "$observed" = "$expected" ] || [ "$observed" = "$previous" ] || die "installed binary changed; inspect before replacing"
+fi
+work=$(mktemp -d "$dir/.riptide-install.XXXXXXXX")
+new_receipt=''
+trap 'rm -rf "$work"; if [ -n "$new_receipt" ]; then rm -f "$new_receipt"; fi' EXIT
+trap 'exit 1' INT TERM HUP
+download() {
+  # HTTP status is handled separately: only a real 404 allows source fallback.
+  code=$(curl --proto '=https' --proto-redir '=https' -sSL --max-redirs 5 \
+    --connect-timeout 10 --max-time 120 --max-filesize "$3" -o "$2" -w '%{http_code}' "$1") || return 1
+  [ "$(wc -c < "$2")" -le "$3" ] || die "download too large"
+  printf '%s' "$code"
 }
-
-detect_arch() {
-  case "$(uname -m)" in
-    x86_64|amd64)  printf 'amd64' ;;
-    aarch64|arm64) printf 'arm64' ;;
-    *)             die "Unsupported architecture: $(uname -m). Supported: amd64, arm64." ;;
+if [ "$source_build" = 0 ] && [ -z "$version" ]; then
+  status=$(download "https://api.github.com/repos/$repo/releases/latest" "$work/latest" 1048576)
+  case $status in
+    200) version=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$work/latest"); valid_tag "$version";;
+    404) source_build=1;;
+    *) die "release API returned $status";;
   esac
+fi
+if [ "$source_build" = 0 ]; then
+  archive=riptide-$os-$arch.tar.gz
+  base_url=https://github.com/$repo/releases/download/$version
+  status=$(download "$base_url/$archive" "$work/archive" 134217728)
+  case $status in
+    200)
+      status=$(download "$base_url/checksums.txt" "$work/sums" 65536)
+      [ "$status" = 200 ] || die "checksum download failed ($status)"
+      expected=$(awk -v f="$archive" '{sub(/\r$/,"")} $NF==f || $NF=="*"f {
+        if (NF!=2 || length($1)!=64 || $1~/[^0-9a-fA-F]/) exit 1
+        n++; print tolower($1)
+      } END {if (n!=1) exit 1}' "$work/sums") || die "missing, invalid or duplicate checksum"
+      actual=$(digest "$work/archive")
+      [ "$expected" = "$actual" ] || die "checksum mismatch"
+      tar -xzOf "$work/archive" "riptide-$os-$arch/riptide" > "$work/riptide"
+      ;;
+    404) source_build=1;;
+    *) die "archive download failed ($status)";;
+  esac
+fi
+if [ "$source_build" = 1 ]; then
+  command -v go >/dev/null || die "source install requires Go 1.25+"
+  # The Go module path intentionally retains the original account name.
+  GOBIN=$work go install "github.com/Foxemsx/riptide/cmd/riptide@${version:-latest}"
+fi
+[ -s "$work/riptide" ] || die "empty or missing binary"
+actual=$(digest "$work/riptide")
+chmod 755 "$work/riptide"
+record() {
+  new_receipt=$(mktemp "$cfg/.install.XXXXXXXX")
+  printf '%s\n' "$dir" "$actual" "$profile" > "$new_receipt"
+  if [ -n "$1" ]; then printf '%s\n' "$1" >> "$new_receipt"; fi
+  mv -f "$new_receipt" "$receipt"
+  new_receipt=''
 }
-
-verify_sha256() {
-  file="$1"
-  expected="$2"
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "$file" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+# Write intent first. During replacement the receipt recognizes *only* the
+# verified new digest and the old digest actually observed at this path.
+# Either install or uninstall can resume after any failed atomic rename.
+transition=''
+if [ "$observed" != "$actual" ]; then transition=$observed; fi
+record "$transition"
+if [ -n "$observed" ]; then
+  [ -f "$dest" ] && [ ! -L "$dest" ] && [ "$(digest "$dest")" = "$observed" ] || die "installed binary changed during download"
+  mv -f "$work/riptide" "$dest"
+else
+  [ ! -e "$dest" ] && [ ! -L "$dest" ] || die "install target appeared during download"
+  # BSD/GNU mv -n may report success when it skipped a competing file.
+  mv -n "$work/riptide" "$dest"
+  [ ! -e "$work/riptide" ] || die "install target appeared during publication"
+fi
+if [ -n "$transition" ]; then record ''; fi
+case :$PATH: in *:"$dir":*) edit_path=0;; esac
+if [ "$edit_path" = 1 ] && [ "$profile" = none ]; then
+  shell=${SHELL:-sh}
+  case ${shell##*/} in
+    fish) profile=.config/fish/conf.d/riptide.fish;;
+    zsh) profile=.zshrc;;
+    bash) profile=.bashrc; if [ "$os" = darwin ] && [ -f "$HOME/.bash_profile" ]; then profile=.bash_profile; fi;;
+    *) profile=.profile;;
+  esac
+  rc=$HOME/$profile
+  line="export PATH='$dir':\"\$PATH\" # riptide"
+  if [ "$profile" = .config/fish/conf.d/riptide.fish ]; then line="set -gx PATH '$dir' \$PATH # riptide"; fi
+  if [ -L "$rc" ] || { [ -e "$rc" ] && [ ! -f "$rc" ]; }; then
+    printf 'Not editing special profile %s; configure PATH manually.\n' "$rc" >&2
   else
-    warn "Neither sha256sum nor shasum found; skipping checksum verification."
-    return 0
-  fi
-  [ "$actual" = "$expected" ] || die "Checksum mismatch for $(basename "$file") (expected $expected, got $actual)"
-}
-
-resolve_latest_version() {
-  tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' \
-    "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    | head -n 1 || true)"
-  printf '%s' "$tag"
-}
-
-install_from_release() {
-  os="$1"
-  arch="$2"
-  tag="$3"
-  tmpdir="$4"
-
-  archive="${BIN_NAME}-${os}-${arch}.tar.gz"
-  base_url="https://github.com/$REPO/releases/download/$tag"
-
-  info "Downloading riptide $tag ($os/$arch)…"
-  curl -fsSL "$base_url/$archive" -o "$tmpdir/$archive" || return 1
-
-  if curl -fsSL "$base_url/checksums.txt" -o "$tmpdir/checksums.txt" 2>/dev/null; then
-    expected="$(awk -v f="$archive" '$2 == f || $2 == ("*" f) { print $1; exit }' "$tmpdir/checksums.txt")"
-    if [ -n "$expected" ]; then
-      verify_sha256 "$tmpdir/$archive" "$expected"
-      ok "Verified SHA-256 checksum"
+    found=1
+    if [ -f "$rc" ]; then
+      if grep -Fxq "$line" "$rc"; then found=0; else found=$?; fi
     fi
+    case $found in
+      0) :;; # Preexisting line: do not claim it.
+      1) profile="pending:$profile"
+         record ''
+         mkdir -p "$(dirname "$rc")"
+         if [ -s "$rc" ] && [ -n "$(tail -c 1 "$rc")" ]; then printf '\n' >> "$rc"; fi
+         printf '%s\n' "$line" >> "$rc"
+         profile=${profile#pending:}
+         record '';;
+      *) die "could not inspect $rc";;
+    esac
   fi
-
-  tar -C "$tmpdir" -xzf "$tmpdir/$archive" || die "Failed to extract $archive"
-
-  bin_src="$(find "$tmpdir" -type f -name "$BIN_NAME" | head -n 1)"
-  [ -n "$bin_src" ] || die "Archive did not contain '$BIN_NAME'"
-
-  mkdir -p "$INSTALL_DIR"
-  cp "$bin_src" "$INSTALL_DIR/$BIN_NAME.tmp.$$"
-  chmod 755 "$INSTALL_DIR/$BIN_NAME.tmp.$$"
-  mv -f "$INSTALL_DIR/$BIN_NAME.tmp.$$" "$INSTALL_DIR/$BIN_NAME"
-  return 0
+fi
+printf 'Installed %s. Open a new shell or run the full path.\n' "$dest"
 }
-
-install_from_source() {
-  ref="${1:-latest}"
-  command -v go >/dev/null 2>&1 || die "Go toolchain not found. Install Go 1.23+ or download a release binary."
-  info "Building riptide ($ref) from source with $(go version | awk '{print $3}')…"
-  mkdir -p "$INSTALL_DIR"
-  GOBIN="$INSTALL_DIR" go install "github.com/$REPO/cmd/$BIN_NAME@$ref" \
-    || GOBIN="$INSTALL_DIR" go install "github.com/$REPO/cmd/$BIN_NAME@main" \
-    || die "go install failed"
-}
-
-path_contains() {
-  case ":$PATH:" in
-    *":$1:"*) return 0 ;;
-    *)        return 1 ;;
-  esac
-}
-
-append_path_line() {
-  rc="$1"
-  line="$2"
-  if [ -f "$rc" ] && grep -qF "$INSTALL_DIR" "$rc" 2>/dev/null; then
-    return 0
-  fi
-  mkdir -p "$(dirname "$rc")"
-  printf '\n%s # riptide\n' "$line" >> "$rc"
-  ok "Added $INSTALL_DIR to $rc"
-}
-
-configure_path() {
-  if [ "$MODIFY_PATH" -eq 0 ] || path_contains "$INSTALL_DIR"; then
-    return 0
-  fi
-
-  shell_name="$(basename "${SHELL:-sh}")"
-  case "$shell_name" in
-    fish)
-      fish_conf="$HOME/.config/fish/conf.d/riptide.fish"
-      mkdir -p "$(dirname "$fish_conf")"
-      printf 'fish_add_path "%s"\n' "$INSTALL_DIR" > "$fish_conf"
-      ok "Added $INSTALL_DIR to $fish_conf"
-      ;;
-    zsh)
-      append_path_line "$HOME/.zshrc" "export PATH=\"$INSTALL_DIR:\$PATH\""
-      ;;
-    bash)
-      if [ "$(uname -s)" = "Darwin" ] && [ -f "$HOME/.bash_profile" ]; then
-        append_path_line "$HOME/.bash_profile" "export PATH=\"$INSTALL_DIR:\$PATH\""
-      else
-        append_path_line "$HOME/.bashrc" "export PATH=\"$INSTALL_DIR:\$PATH\""
-      fi
-      ;;
-    *)
-      append_path_line "$HOME/.profile" "export PATH=\"$INSTALL_DIR:\$PATH\""
-      ;;
-  esac
-}
-
-main() {
-  need_cmd curl
-  need_cmd tar
-
-  os="$(detect_os)"
-  arch="$(detect_arch)"
-
-  TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/riptide-install.XXXXXX")"
-  trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
-
-  printf '\n%s≈ riptide installer%s %s(%s/%s)%s\n\n' "$C_CYAN$C_BOLD" "$C_RESET" "$C_DIM" "$os" "$arch" "$C_RESET"
-
-  if [ "$FROM_SOURCE" -eq 1 ]; then
-    install_from_source "${VERSION:-latest}"
-  else
-    tag="$VERSION"
-    if [ -z "$tag" ]; then
-      tag="$(resolve_latest_version)"
-    fi
-    if [ -n "$tag" ]; then
-      if ! install_from_release "$os" "$arch" "$tag" "$TMPDIR_WORK"; then
-        warn "Prebuilt archive unavailable for $tag ($os/$arch); falling back to source build."
-        install_from_source "$tag"
-      fi
-    else
-      warn "No published release found; falling back to source build."
-      install_from_source "latest"
-    fi
-  fi
-
-  configure_path
-
-  installed_ver="$("$INSTALL_DIR/$BIN_NAME" --version 2>/dev/null || printf '%s' "$BIN_NAME")"
-  printf '\n'
-  ok "Installed $installed_ver to $INSTALL_DIR/$BIN_NAME"
-
-  if ! path_contains "$INSTALL_DIR"; then
-    printf '\n%sRestart your shell or run:%s\n' "$C_DIM" "$C_RESET"
-    printf '  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
-  fi
-  printf '\nRun %sriptide%s to launch.\n\n' "$C_BOLD" "$C_RESET"
-}
-
-main "$@"
+# Keep invocation in a complete parse unit, including its arguments.
+{ main "$@"; }

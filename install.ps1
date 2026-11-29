@@ -1,110 +1,120 @@
-# Riptide installer for Windows (PowerShell 5.1+).
-# Usage:
-#   irm https://raw.githubusercontent.com/Foxemsx/riptide/main/install.ps1 | iex
-#   .\install.ps1 [-Version v2.0.0] [-InstallDir C:\path\to\bin] [-NoPath]
-
+# Standalone PowerShell 5.1+ installer. Requires the Windows curl.exe.
 [CmdletBinding()]
 param(
     [string]$Version = $env:RIPTIDE_VERSION,
-    [string]$InstallDir = $(if ($env:RIPTIDE_INSTALL_DIR) { $env:RIPTIDE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "riptide\bin" }),
+    [string]$InstallDir = $(if ($env:RIPTIDE_INSTALL_DIR) { $env:RIPTIDE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'riptide\bin' }),
     [switch]$NoPath
 )
-
-$ErrorActionPreference = "Stop"
-$Repo = "Foxemsx/riptide"
-$BinName = "riptide.exe"
-
-function Write-Step([string]$Msg) { Write-Host "==> " -ForegroundColor Cyan -NoNewline; Write-Host $Msg }
-function Write-Ok([string]$Msg)   { Write-Host "[ok] " -ForegroundColor Green -NoNewline; Write-Host $Msg }
-
-function Get-Arch {
-    $arch = $env:PROCESSOR_ARCHITECTURE
-    switch ($arch) {
-        "AMD64" { return "amd64" }
-        "ARM64" { return "arm64" }
-        default { throw "Unsupported Windows architecture: $arch (supported: AMD64, ARM64)" }
+$ErrorActionPreference = 'Stop'
+function Fetch([string]$Url, [string]$File, [int]$Limit) {
+    & curl.exe --proto '=https' --proto-redir '=https' -fsSL --max-redirs 5 --connect-timeout 10 --max-time 120 --max-filesize $Limit -o $File $Url
+    if ($LASTEXITCODE -ne 0) { throw "Download failed: $Url" }
+    if ((Get-Item -LiteralPath $File).Length -gt $Limit) { throw 'Download too large' }
+}
+function Check-Plain([string]$Path) {
+    for ($p = $Path; $p; $p = [IO.Path]::GetDirectoryName($p)) {
+        $item = Get-Item -Force -LiteralPath $p -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Refusing reparse point: $p" }
     }
 }
-
-function Resolve-LatestVersion {
-    $headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "riptide-installer" }
-    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
-    return $rel.tag_name
+if ($InstallDir -notmatch '^[A-Za-z]:[\\/]' -or $InstallDir -match '[;%\x00-\x1f]') { throw 'Expected an absolute local install directory' }
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+if ($InstallDir.Length -lt 3) { throw 'Choose a directory below the drive root' }
+$dest = Join-Path $InstallDir 'riptide.exe'
+$cfg = Join-Path $env:APPDATA 'riptide'
+$receipt = Join-Path $cfg 'install.json'
+Check-Plain $dest
+Check-Plain $receipt
+$added = $false
+$observed = $null
+$old = $null
+$stage = $null
+$state = $null
+if ([IO.File]::Exists($receipt)) {
+    if ((Get-Item -LiteralPath $receipt).Length -gt 16384) { throw 'Oversized receipt' }
+    $old = [IO.File]::ReadAllText($receipt) | ConvertFrom-Json
+    if ($old.dir -isnot [string] -or $old.dir -cne $InstallDir -or $old.digest -isnot [string] -or $old.digest -notmatch '\A[a-f0-9]{64}\z' -or $old.pathAdded -isnot [bool]) { throw 'Invalid receipt or different installation directory' }
+    if ($null -ne $old.previousDigest -and ($old.previousDigest -isnot [string] -or $old.previousDigest -notmatch '\A[a-f0-9]{64}\z')) { throw 'Invalid previous digest' }
+    if ($null -ne $old.pathPending -and ($old.pathPending -isnot [bool] -or $old.pathAdded)) { throw 'Invalid PATH transaction state' }
+    if ($old.pathPending) { Write-Warning "Interrupted PATH change: inspect $InstallDir manually. Existing entries will not be claimed." }
+    $added = $old.pathAdded
 }
-
-$arch = Get-Arch
-Write-Host ""
-Write-Host "riptide installer " -ForegroundColor Cyan -NoNewline
-Write-Host "(windows/$arch)" -ForegroundColor DarkGray
-Write-Host ""
-
-if (-not $Version) {
-    $Version = Resolve-LatestVersion
+if (Test-Path -LiteralPath $dest) {
+    $observed = (Get-FileHash -LiteralPath $dest).Hash
+    if (!$old -or !$observed -or ($observed -ne $old.digest -and $observed -ne $old.previousDigest)) { throw "Refusing to replace unowned or changed $dest" }
 }
-if (-not $Version) {
-    throw "Could not determine the latest release version."
+switch ($env:PROCESSOR_ARCHITECTURE) {
+    'AMD64' { $arch = 'amd64' }; 'ARM64' { $arch = 'arm64' }; default { throw 'Unsupported architecture' }
 }
-
-$archive = "riptide-windows-$arch.zip"
-$baseUrl = "https://github.com/$Repo/releases/download/$Version"
-$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("riptide-install-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-
+$tmp = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid()))).FullName
 try {
-    $zipPath = Join-Path $tmpDir $archive
-    Write-Step "Downloading riptide $Version (windows/$arch)..."
-    Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $zipPath -UseBasicParsing
-
-    $checksumPath = Join-Path $tmpDir "checksums.txt"
+    if (!$Version) {
+        $api = Join-Path $tmp 'release'
+        Fetch 'https://api.github.com/repos/Foxems/riptide/releases/latest' $api 1048576
+        $Version = ([IO.File]::ReadAllText($api) | ConvertFrom-Json).tag_name
+    }
+    if ($Version -notmatch '\A[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\z') { throw 'Invalid release tag' }
+    $stem = "riptide-windows-$arch"
+    $archive = "$stem.zip"
+    $base = "https://github.com/Foxems/riptide/releases/download/$Version"
+    $zip = Join-Path $tmp 'archive'
+    $manifest = Join-Path $tmp 'checksums'
+    Fetch "$base/$archive" $zip 134217728
+    Fetch "$base/checksums.txt" $manifest 65536
+    $name = [regex]::Escape($archive)
+    $lines = @([IO.File]::ReadAllLines($manifest) | Where-Object { $_ -cmatch "(^|\s)\*?$name\s*$" })
+    if ($lines.Count -ne 1 -or $lines[0] -cnotmatch "^([a-fA-F0-9]{64})\s+\*?$name\s*$") { throw 'Missing, invalid or duplicate SHA-256 checksum' }
+    $expected = $Matches[1]
+    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
+    [void][IO.Directory]::CreateDirectory($InstallDir)
+    [void][IO.Directory]::CreateDirectory($cfg)
+    $stage = Join-Path $InstallDir ([guid]::NewGuid())
+    $state = Join-Path $cfg ([guid]::NewGuid())
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $reader = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
-        Invoke-WebRequest -Uri "$baseUrl/checksums.txt" -OutFile $checksumPath -UseBasicParsing
-        $line = Get-Content $checksumPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($archive))$" } | Select-Object -First 1
-        if ($line) {
-            $expected = ($line -split '\s+')[0].ToLowerInvariant()
-            $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $expected) {
-                throw "Checksum mismatch for $archive (expected $expected, got $actual)"
+        $entry = $reader.GetEntry("$stem/riptide.exe")
+        if (!$entry -or !$entry.Length) { throw 'Missing executable' }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $stage)
+    } finally { $reader.Dispose() }
+    $digest = (Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash
+    function Record([string]$Previous, [switch]$PendingPath) {
+        $data = @{dir=$InstallDir; digest=$digest; pathAdded=$added}
+        if ($Previous) { $data.previousDigest = $Previous }
+        if ($PendingPath) { $data.pathPending = $true }
+        [IO.File]::WriteAllText($state, ($data | ConvertTo-Json))
+        if ([IO.File]::Exists($receipt)) { [IO.File]::Replace($state, $receipt, [NullString]::Value) } else { [IO.File]::Move($state, $receipt) }
+    }
+    # Prepare ownership before publishing the executable. Until finalization
+    # either the previously observed or staged bytes can legitimately be there.
+    $transition = if ($digest -ne $observed) { $observed }
+    Record -Previous $transition
+    Check-Plain $dest
+    if ($observed) {
+        if ((Get-FileHash -LiteralPath $dest).Hash -ne $observed) { throw 'Installed binary changed during download' }
+        [IO.File]::Replace($stage, $dest, [NullString]::Value)
+    } else {
+        [IO.File]::Move($stage, $dest)
+    }
+    if ($transition) { Record }
+    if (!$NoPath -and !$added) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        try {
+            $raw = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+            if (($raw -split ';') -notcontains $InstallDir) {
+                $kind = if ($null -eq $raw) { 'ExpandString' } else { $key.GetValueKind('Path') }
+                $value = if ($raw) { "$raw;$InstallDir" } else { $InstallDir }
+                Record -PendingPath
+                if ($key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames') -cne $raw) { throw 'User PATH changed; retry' }
+                $key.SetValue('Path', $value, $kind)
+                $added = $true
+                Record
             }
-            Write-Ok "Verified SHA-256 checksum"
-        }
-    } catch {
-        if ($_.Exception.Message -like "Checksum mismatch*") { throw }
+        } finally { $key.Dispose() }
     }
-
-    $extractDir = Join-Path $tmpDir "extract"
-    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-    $exe = Get-ChildItem -Path $extractDir -Recurse -Filter $BinName | Select-Object -First 1
-    if (-not $exe) {
-        throw "Archive did not contain $BinName"
-    }
-
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    $dest = Join-Path $InstallDir $BinName
-    Copy-Item -Path $exe.FullName -Destination $dest -Force
-
-    if (-not $NoPath) {
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        $entries = @()
-        if ($userPath) { $entries = $userPath -split ';' | Where-Object { $_ -ne '' } }
-        if ($entries -notcontains $InstallDir) {
-            $newPath = ($entries + $InstallDir) -join ';'
-            [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-            Write-Ok "Added $InstallDir to user PATH"
-        }
-        if (($env:Path -split ';') -notcontains $InstallDir) {
-            $env:Path = "$InstallDir;$env:Path"
-        }
-    }
-
-    $verOut = & $dest --version 2>$null
-    if (-not $verOut) { $verOut = "riptide $Version" }
-    Write-Host ""
-    Write-Ok "Installed $verOut to $dest"
-    Write-Host ""
-    Write-Host "Run " -NoNewline
-    Write-Host "riptide" -ForegroundColor White -NoNewline
-    Write-Host " to launch (open a new terminal if PATH just updated)."
-    Write-Host ""
+    Write-Host "Installed $dest. Start a new login session to refresh PATH."
 } finally {
-    Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($stage) { [IO.File]::Delete($stage) }
+    if ($state) { [IO.File]::Delete($state) }
+    [IO.Directory]::Delete($tmp, $true)
 }
