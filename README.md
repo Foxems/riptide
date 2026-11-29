@@ -58,8 +58,8 @@ sh install.sh
 Downloads the latest Windows release, verifies SHA-256, and adds `%LocalAppData%\riptide\bin` to your user `PATH`:
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/Foxems/riptide/main/install.ps1 -OutFile install.ps1
-.\install.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/Foxems/riptide/main/install.ps1 -OutFile "$env:TEMP\install.ps1"
+& "$env:TEMP\install.ps1"
 ```
 
 Inspect the downloaded script before running it, or use a tagged script and
@@ -182,8 +182,8 @@ sh uninstall.sh
 
 ```powershell
 # Windows (PowerShell)
-Invoke-WebRequest https://raw.githubusercontent.com/Foxems/riptide/main/uninstall.ps1 -OutFile uninstall.ps1
-.\uninstall.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/Foxems/riptide/main/uninstall.ps1 -OutFile "$env:TEMP\uninstall.ps1"
+& "$env:TEMP\uninstall.ps1"
 ```
 
 `--dir DIR` / `-InstallDir DIR` checks the expected installer prefix.

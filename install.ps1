@@ -11,6 +11,15 @@ function Fetch([string]$Url, [string]$File, [int]$Limit) {
     if ($LASTEXITCODE -ne 0) { throw "Download failed: $Url" }
     if ((Get-Item -LiteralPath $File).Length -gt $Limit) { throw 'Download too large' }
 }
+function Notify-EnvChange {
+    try {
+        if (-not ('RiptideNativeEnv' -as [type])) {
+            Add-Type -Namespace '' -Name RiptideNativeEnv -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+        }
+        $res = [UIntPtr]::Zero
+        [void][RiptideNativeEnv]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 2000, [ref]$res)
+    } catch {}
+}
 function Check-Plain([string]$Path) {
     for ($p = $Path; $p; $p = [IO.Path]::GetDirectoryName($p)) {
         $item = Get-Item -Force -LiteralPath $p -ErrorAction SilentlyContinue
@@ -109,10 +118,11 @@ try {
                 $key.SetValue('Path', $value, $kind)
                 $added = $true
                 Record
+                Notify-EnvChange
             }
         } finally { $key.Dispose() }
     }
-    Write-Host "Installed $dest. Start a new login session to refresh PATH."
+    Write-Host "Installed $dest. Open a new terminal window and run 'riptide'."
 } finally {
     if ($stage) { [IO.File]::Delete($stage) }
     if ($state) { [IO.File]::Delete($state) }

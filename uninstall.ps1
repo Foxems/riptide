@@ -1,6 +1,15 @@
 [CmdletBinding()]
 param([string]$InstallDir = $env:RIPTIDE_INSTALL_DIR, [switch]$Purge, [switch]$Yes)
 $ErrorActionPreference = 'Stop'
+function Notify-EnvChange {
+    try {
+        if (-not ('RiptideNativeEnv' -as [type])) {
+            Add-Type -Namespace '' -Name RiptideNativeEnv -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+        }
+        $res = [UIntPtr]::Zero
+        [void][RiptideNativeEnv]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 2000, [ref]$res)
+    } catch {}
+}
 function Check-Plain([string]$Path) {
     for ($p = $Path; $p; $p = [IO.Path]::GetDirectoryName($p)) {
         $item = Get-Item -Force -LiteralPath $p -ErrorAction SilentlyContinue
@@ -46,6 +55,7 @@ if ($r) {
                 if (@($entries | Where-Object { $_ -ceq $r.dir }).Count -eq 1) {
                     $value = @($entries | Where-Object { $_ -cne $r.dir }) -join ';'
                     $key.SetValue('Path', $value, $key.GetValueKind('Path'))
+                    Notify-EnvChange
                 }
             } finally { $key.Dispose() }
         }
