@@ -1,8 +1,12 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"math"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -91,6 +95,25 @@ func TestStoreRoundTrip(t *testing.T) {
 	}
 	if got := s.GetSetting("theme", "default"); got != "default" {
 		t.Fatalf("theme not wiped on reset(true): %q", got)
+	}
+}
+
+func TestLiteralPrivateDatabaseAndMissingRename(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "saved # 100%.db")
+	s, err := OpenPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.RenameRun(999, "missing"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing rename: %v", err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() == 0 {
+		t.Fatalf("literal database not populated: %v", err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0600 {
+		t.Fatalf("database mode: %v", fi.Mode())
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -29,6 +30,20 @@ func TestIsNewer(t *testing.T) {
 	}
 }
 
+func TestReleaseMetadataLimits(t *testing.T) {
+	for _, body := range []string{
+		`{"tag_name":"not a tag"}`,
+		`{"tag_name":"v2.0.0"}` + strings.Repeat(" ", 512<<10),
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		result := checkEndpoint(context.Background(), srv.URL, "v1.0")
+		srv.Close()
+		if result.Err == nil || result.UpdateAvailable {
+			t.Fatal("accepted invalid release metadata")
+		}
+	}
+}
+
 func TestNormalize(t *testing.T) {
 	if got := normalize("v1.3.1-3-gabcdef-dirty"); got != "1.3.1" {
 		t.Fatalf("normalize = %q", got)
@@ -39,7 +54,7 @@ func TestCheckEndpoint(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(ghRelease{
 			TagName: "v2.0.0",
-			HTMLURL: "https://github.com/Foxemsx/riptide/releases/tag/v2.0.0",
+			HTMLURL: "https://example.org/ignored",
 		})
 	}))
 	defer srv.Close()
@@ -51,7 +66,7 @@ func TestCheckEndpoint(t *testing.T) {
 	if !res.UpdateAvailable || res.Latest != "v2.0.0" {
 		t.Fatalf("expected update available, got %+v", res)
 	}
-	if res.OpenURL != "https://github.com/Foxemsx/riptide/releases/tag/v2.0.0" {
+	if res.OpenURL != ReleasesURL+"/tag/v2.0.0" {
 		t.Fatalf("unexpected OpenURL: %q", res.OpenURL)
 	}
 

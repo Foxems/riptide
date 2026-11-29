@@ -4,17 +4,27 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	RepoURL     = "https://github.com/Foxemsx/riptide"
-	ReleasesURL = "https://github.com/Foxemsx/riptide/releases"
-	apiLatest   = "https://api.github.com/repos/Foxemsx/riptide/releases/latest"
+	RepoURL     = "https://github.com/Foxems/riptide"
+	ReleasesURL = RepoURL + "/releases"
+	apiLatest   = "https://api.github.com/repos/Foxems/riptide/releases/latest"
 )
+
+var validTag = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}$`)
+
+// IsProjectURL permits only links that Riptide itself can construct.
+func IsProjectURL(s string) bool {
+	tag, ok := strings.CutPrefix(s, ReleasesURL+"/tag/")
+	return s == RepoURL || s == ReleasesURL || (ok && validTag.MatchString(tag))
+}
 
 type Result struct {
 	Current         string
@@ -51,7 +61,7 @@ func checkEndpoint(ctx context.Context, endpoint, current string) Result {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "riptide/"+r.Current)
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		r.Err = err
@@ -65,23 +75,25 @@ func checkEndpoint(ctx context.Context, endpoint, current string) Result {
 	}
 
 	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	const limit = 512 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(body) > limit {
+		r.Err = fmt.Errorf("invalid release response")
+		return r
+	}
+	if err := json.Unmarshal(body, &rel); err != nil {
 		r.Err = err
 		return r
 	}
-	if rel.TagName == "" {
-		r.Err = fmt.Errorf("empty release tag")
+	if !validTag.MatchString(rel.TagName) {
+		r.Err = fmt.Errorf("invalid release tag")
 		return r
 	}
 
 	r.Latest = rel.TagName
 	if canCompare(r.Current) && isNewer(r.Latest, r.Current) {
 		r.UpdateAvailable = true
-		if rel.HTMLURL != "" {
-			r.OpenURL = rel.HTMLURL
-		} else {
-			r.OpenURL = ReleasesURL
-		}
+		r.OpenURL = ReleasesURL + "/tag/" + r.Latest
 	}
 	return r
 }

@@ -1,10 +1,13 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -42,21 +45,63 @@ func Open() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create config dir: %w", err)
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("invalid config directory")
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0700); err != nil {
+			return nil, err
+		}
 	}
 	return OpenPath(filepath.Join(dir, "riptide.db"))
 }
 
 // OpenPath opens a SQLite store at the given path.
 func OpenPath(path string) (*Store, error) {
-	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		fi, e := os.Lstat(abs + suffix)
+		if os.IsNotExist(e) {
+			continue
+		}
+		if e != nil {
+			return nil, e
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("invalid database file")
+		}
+		if runtime.GOOS != "windows" {
+			if e := os.Chmod(abs+suffix, 0600); e != nil {
+				return nil, e
+			}
+		}
+	}
+	f, err := os.OpenFile(abs, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = f.Close(); err != nil {
+		return nil, err
+	}
+	name := filepath.ToSlash(abs)
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
+	}
+	u := url.URL{Scheme: "file", Path: name, RawQuery: "_pragma=busy_timeout(1000)&_pragma=journal_mode(WAL)"}
+	dsn := u.String()
 	d, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// Single connection prevents SQLITE_BUSY under concurrent reads/writes.
-	d.SetMaxOpenConns(1)
+	// WAL readers needn't queue behind a busy writer.
+	d.SetMaxOpenConns(4)
 	s := &Store{db: d, path: path}
 	if err := s.migrate(); err != nil {
 		_ = d.Close()
@@ -67,7 +112,7 @@ func OpenPath(path string) (*Store, error) {
 
 func configDir() (string, error) {
 	base, err := os.UserConfigDir()
-	if err != nil || base == "" {
+	if err != nil || !filepath.IsAbs(base) {
 		home, herr := os.UserHomeDir()
 		if herr != nil {
 			return "", fmt.Errorf("resolve config dir: %v / %v", err, herr)
@@ -115,21 +160,31 @@ CREATE INDEX IF NOT EXISTS idx_test_runs_created ON test_runs(created_at DESC);
 }
 
 func (s *Store) GetSetting(key, def string) string {
+	v, _ := s.LookupSetting(key, def)
+	return v
+}
+
+func (s *Store) LookupSetting(key, def string) (string, error) {
 	if s == nil {
-		return def
+		return def, fmt.Errorf("database not open")
 	}
 	var v string
 	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v); err != nil {
-		return def
+		if err == sql.ErrNoRows {
+			return def, nil
+		}
+		return def, err
 	}
-	return v
+	return v, nil
 }
 
 func (s *Store) SetSetting(key, value string) error {
 	if s == nil {
 		return nil
 	}
-	_, err := s.db.Exec(`
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := s.db.ExecContext(ctx, `
 INSERT INTO settings(key, value) VALUES(?, ?)
 ON CONFLICT(key) DO UPDATE SET value = excluded.value
 `, key, value)
@@ -149,7 +204,9 @@ func (s *Store) SaveTestRun(r TestRun) (int64, error) {
 	if r.CreatedAt.IsZero() {
 		r.CreatedAt = time.Now()
 	}
-	res, err := s.db.Exec(`
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := s.db.ExecContext(ctx, `
 INSERT INTO test_runs(
 	name, kind, download_mbps, upload_mbps, ping_ms,
 	download_peak, upload_peak, server, created_at
@@ -170,7 +227,16 @@ func (s *Store) RenameRun(id int64, name string) error {
 	if name == "" {
 		name = "Untitled"
 	}
-	_, err := s.db.Exec(`UPDATE test_runs SET name = ? WHERE id = ?`, name, id)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := s.db.ExecContext(ctx, `UPDATE test_runs SET name = ? WHERE id = ?`, name, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
 	return err
 }
 
@@ -255,16 +321,22 @@ func (s *Store) Reset(wipeSettings bool) error {
 	if s == nil {
 		return fmt.Errorf("database not open")
 	}
-	if _, err := s.db.Exec(`DELETE FROM test_runs`); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM test_runs`); err != nil {
 		return err
 	}
 	if wipeSettings {
-		if _, err := s.db.Exec(`DELETE FROM settings`); err != nil {
+		if _, err := tx.Exec(`DELETE FROM settings`); err != nil {
 			return err
 		}
 	}
-	_, _ = s.db.Exec(`VACUUM`)
-	return nil
+	return tx.Commit()
 }
 
 func FormatWhen(t time.Time) string {
