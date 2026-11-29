@@ -319,15 +319,6 @@ func renderCompactBar(t apptheme.Theme, section, tagline string) string {
 	return strings.Join(parts, "")
 }
 
-// Legacy aliases kept until all screens migrate to renderBrandHeader / renderCompactBar.
-func renderHeader(tagline string) string {
-	return renderBrandHeader(apptheme.DefaultTheme, tagline, 0)
-}
-
-func renderCompactHeader(tagline string) string {
-	return renderCompactBar(apptheme.DefaultTheme, "", tagline)
-}
-
 func clamp01(v float64) float64 {
 	if v < 0 {
 		return 0

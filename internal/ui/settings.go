@@ -27,6 +27,9 @@ const (
 	aboutBMCURL    = "https://buymeacoffee.com/foxemsx"
 )
 
+type themeChangedMsg struct{ name string }
+type dbResetMsg struct{}
+
 type settingsModel struct {
 	theme   apptheme.Theme
 	compact bool
@@ -49,20 +52,17 @@ type settingsModel struct {
 
 	dbPath   string
 	runCount int
+	avg      db.Averages
 
-	aboutHover int // 0 none, 1 github, 2 bmc
+	aboutCursor int // 1 = GitHub, 2 = Buy me a coffee
 }
-
-type themeChangedMsg struct{ name string }
-type dbResetMsg struct{}
 
 func newSettingsModel(theme apptheme.Theme, compact bool, store *db.Store, version string) *settingsModel {
 	ti := textinput.New()
-	ti.Placeholder = "themes, reset, uninstall…"
+	ti.Placeholder = "Search themes, reset, uninstall, about…"
 	ti.CharLimit = 40
 	ti.Width = 48
 	ti.Prompt = ""
-	ti.Focus()
 
 	names := apptheme.Names()
 	idx := 0
@@ -77,27 +77,33 @@ func newSettingsModel(theme apptheme.Theme, compact bool, store *db.Store, versi
 	}
 
 	m := &settingsModel{
-		theme:      theme,
-		compact:    compact,
-		store:      store,
-		version:    version,
-		search:     ti,
-		focus:      focusSearch,
-		themeNames: names,
-		themeIdx:   idx,
+		theme:       theme,
+		compact:     compact,
+		store:       store,
+		version:     version,
+		search:      ti,
+		focus:       focusThemes,
+		themeNames:  names,
+		themeIdx:    idx,
+		aboutCursor: 1,
 	}
-	if store != nil {
-		m.dbPath = store.Path()
-		n, _ := store.CountRuns()
-		m.runCount = n
-	}
+	m.refreshStats()
 	m.styleSearch()
 	m.refilter()
 	return m
 }
 
+func (m *settingsModel) refreshStats() {
+	if m.store == nil {
+		return
+	}
+	m.dbPath = m.store.Path()
+	m.runCount, _ = m.store.CountRuns()
+	m.avg, _ = m.store.Averages("speed")
+}
+
 func (m *settingsModel) styleSearch() {
-	bg := m.theme.MenuIdleFill
+	bg := m.theme.Surface()
 	m.search.TextStyle = lipgloss.NewStyle().Foreground(m.theme.Foreground).Background(bg)
 	m.search.PlaceholderStyle = lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg)
 	m.search.PromptStyle = lipgloss.NewStyle().Background(bg)
@@ -106,7 +112,11 @@ func (m *settingsModel) styleSearch() {
 }
 
 func (m *settingsModel) Init() tea.Cmd {
-	return textinput.Blink
+	return nil
+}
+
+func (m *settingsModel) query() string {
+	return strings.ToLower(strings.TrimSpace(m.search.Value()))
 }
 
 func (m *settingsModel) refilter() {
@@ -133,10 +143,6 @@ func (m *settingsModel) refilter() {
 	}
 }
 
-func (m *settingsModel) query() string {
-	return strings.ToLower(strings.TrimSpace(m.search.Value()))
-}
-
 func tokenMatch(q string, keys ...string) bool {
 	if q == "" {
 		return true
@@ -157,20 +163,17 @@ func (m *settingsModel) isSectionQuery() bool {
 	}
 	return tokenMatch(q, "theme", "themes", "color", "palette", "look",
 		"reset", "database", "db", "wipe", "clear", "history", "runs", "data",
-		"uninstall", "remove", "install", "linux", "windows", "manual",
+		"uninstall", "remove", "install", "linux", "macos", "windows", "manual",
 		"about", "support", "donate", "coffee", "github", "version", "info")
 }
 
 func (m *settingsModel) showThemes() bool {
 	q := m.query()
-	if q == "" {
-		return true
-	}
-	if tokenMatch(q, "theme", "themes", "color", "palette", "look") {
+	if q == "" || tokenMatch(q, "theme", "themes", "color", "palette", "look") {
 		return true
 	}
 	return len(m.filtered) > 0 && !tokenMatch(q, "reset", "database", "db", "wipe", "clear",
-		"uninstall", "remove", "install", "linux", "windows", "about", "support",
+		"uninstall", "remove", "install", "linux", "macos", "windows", "about", "support",
 		"donate", "coffee", "github", "info")
 }
 
@@ -179,7 +182,7 @@ func (m *settingsModel) showReset() bool {
 }
 
 func (m *settingsModel) showUninstall() bool {
-	return tokenMatch(m.query(), "uninstall", "remove", "install", "linux", "windows", "manual")
+	return tokenMatch(m.query(), "uninstall", "remove", "install", "linux", "macos", "windows", "manual")
 }
 
 func (m *settingsModel) showAbout() bool {
@@ -187,8 +190,7 @@ func (m *settingsModel) showAbout() bool {
 	if q == "" {
 		return true
 	}
-	return tokenMatch(q, "about", "support", "donate", "coffee", "github", "version", "info",
-		"buymeacoffee", "star")
+	return tokenMatch(q, "about", "support", "donate", "coffee", "github", "version", "info", "buymeacoffee", "star")
 }
 
 func (m *settingsModel) themeList() []int {
@@ -213,46 +215,40 @@ func (m *settingsModel) jumpFromSearch() tea.Cmd {
 		m.focus = focusThemes
 		return m.applyThemeCmd()
 	}
-	if m.showAbout() && !m.showThemes() && !m.showReset() && !m.showUninstall() {
+	switch {
+	case m.showAbout() && !m.showThemes() && !m.showReset() && !m.showUninstall():
 		m.focus = focusAbout
-		return nil
-	}
-	if m.showReset() && !m.showThemes() && !m.showUninstall() && !m.showAbout() {
+	case m.showReset() && !m.showThemes() && !m.showUninstall() && !m.showAbout():
 		m.focus = focusReset
-		return nil
-	}
-	if m.showUninstall() && !m.showThemes() && !m.showReset() && !m.showAbout() {
+	case m.showUninstall() && !m.showThemes() && !m.showReset() && !m.showAbout():
 		m.focus = focusUninstall
-		return nil
-	}
-	if m.showThemes() {
+	case m.showThemes():
 		m.focus = focusThemes
 		list := m.themeList()
-		if len(list) > 0 {
-			in := false
-			for _, fi := range list {
-				if fi == m.themeIdx {
-					in = true
-					break
-				}
-			}
-			if !in {
-				m.themeIdx = list[0]
-			}
+		if len(list) > 0 && !containsInt(list, m.themeIdx) {
+			m.themeIdx = list[0]
 		}
-		return nil
-	}
-	if m.showReset() {
+	case m.showReset():
 		m.focus = focusReset
-		return nil
-	}
-	if m.showUninstall() {
+	case m.showUninstall():
 		m.focus = focusUninstall
-		return nil
+	case m.showAbout():
+		m.focus = focusAbout
+	default:
+		m.search.Focus()
+		m.focus = focusSearch
+		return textinput.Blink
 	}
-	m.search.Focus()
-	m.focus = focusSearch
-	return textinput.Blink
+	return nil
+}
+
+func containsInt(s []int, v int) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *settingsModel) Update(msg tea.Msg) tea.Cmd {
@@ -266,171 +262,122 @@ func (m *settingsModel) Update(msg tea.Msg) tea.Cmd {
 		if m.confirmReset {
 			return m.updateConfirm(msg)
 		}
-
 		key := msg.String()
 
-		if m.focus != focusSearch {
+		if m.focus == focusSearch {
 			switch key {
-			case "esc", "m":
-				return backToMenuCmd()
-			case "q":
-				return tea.Quit
-			case "tab":
-				m.focus = m.nextSection(m.focus)
-				if m.focus == focusSearch {
-					m.search.Focus()
-					return textinput.Blink
+			case "esc":
+				if m.search.Value() != "" {
+					m.search.SetValue("")
+					m.refilter()
+					return nil
 				}
+				m.search.Blur()
+				m.focus = focusThemes
+				return nil
+			case "ctrl+c":
+				return tea.Quit
+			case "tab", "down":
+				m.search.Blur()
+				m.focus = m.nextSection(focusSearch)
 				return nil
 			case "shift+tab":
-				m.focus = m.prevSection(m.focus)
-				if m.focus == focusSearch {
-					m.search.Focus()
-					return textinput.Blink
-				}
+				m.search.Blur()
+				m.focus = m.prevSection(focusSearch)
 				return nil
-			case "down", "j":
-				if m.focus == focusThemes {
-					m.moveTheme(1)
-					return nil
-				}
-				if m.focus == focusAbout {
-					if m.aboutHover < 2 {
-						m.aboutHover++
-					}
-					return nil
-				}
-				// leave section → next
-				m.focus = m.nextSection(m.focus)
-				return nil
-			case "up", "k":
-				if m.focus == focusThemes {
-					m.moveTheme(-1)
-					return nil
-				}
-				if m.focus == focusAbout {
-					if m.aboutHover > 0 {
-						m.aboutHover--
-					}
-					return nil
-				}
-				m.focus = m.prevSection(m.focus)
-				if m.focus == focusSearch {
-					m.search.Focus()
-					return textinput.Blink
-				}
-				return nil
-			case "left", "h":
-				if m.focus == focusThemes {
-					m.moveTheme(-1)
-					return nil
-				}
-				// switch section tabs
-				m.focus = m.prevSection(m.focus)
-				if m.focus == focusSearch {
-					m.focus = m.prevSection(m.focus) // skip search when arrowing sections
-				}
-				return nil
-			case "right", "l":
-				if m.focus == focusThemes {
-					m.moveTheme(1)
-					return nil
-				}
-				m.focus = m.nextSection(m.focus)
-				if m.focus == focusSearch {
-					m.focus = m.nextSection(m.focus)
-				}
-				return nil
-			case "enter", " ":
-				switch m.focus {
-				case focusThemes:
-					return m.applyThemeCmd()
-				case focusReset:
-					m.confirmReset = true
-					m.resetCursor = 0
-					return nil
-				case focusAbout:
-					if m.aboutHover < 1 {
-						m.aboutHover = 2
-					}
-					return m.openAboutCmd(m.aboutHover)
-				}
-			case "1":
-				if m.showThemes() {
-					m.focus = focusThemes
-				}
-				return nil
-			case "2":
-				if m.showReset() {
-					m.focus = focusReset
-				}
-				return nil
-			case "3":
-				if m.showUninstall() {
-					m.focus = focusUninstall
-				}
-				return nil
-			case "4":
-				if m.showAbout() {
-					m.focus = focusAbout
-				}
-				return nil
-			case "/":
-				m.focus = focusSearch
+			case "enter":
+				return m.jumpFromSearch()
+			}
+			var cmd tea.Cmd
+			m.search, cmd = m.search.Update(msg)
+			m.refilter()
+			return cmd
+		}
+
+		switch key {
+		case "esc", "m":
+			return backToMenuCmd()
+		case "q":
+			return tea.Quit
+		case "/":
+			m.focus = focusSearch
+			m.search.Focus()
+			return textinput.Blink
+		case "tab":
+			m.focus = m.nextSection(m.focus)
+			if m.focus == focusSearch {
 				m.search.Focus()
 				return textinput.Blink
-			case "g":
-				if m.showAbout() {
-					m.focus = focusAbout
-					m.aboutHover = 1
-					return m.openAboutCmd(1)
-				}
-			case "b":
-				if m.showAbout() {
-					m.focus = focusAbout
-					m.aboutHover = 2
-					return m.openAboutCmd(2)
-				}
-			case "r":
-				if m.showReset() {
-					m.focus = focusReset
-					m.confirmReset = true
-					m.resetCursor = 0
-					return nil
-				}
 			}
-			return nil
-		}
-
-		// Search focused
-		switch key {
-		case "esc":
-			if m.search.Value() != "" {
-				m.search.SetValue("")
-				m.refilter()
-				return nil
-			}
-			return backToMenuCmd()
-		case "ctrl+c":
-			return tea.Quit
-		case "tab", "down":
-			m.search.Blur()
-			m.focus = m.nextSection(focusSearch)
-			return nil
 		case "shift+tab":
-			m.search.Blur()
-			m.focus = m.prevSection(focusSearch)
-			return nil
-		case "enter":
-			return m.jumpFromSearch()
-		case "up":
-			return nil
+			m.focus = m.prevSection(m.focus)
+			if m.focus == focusSearch {
+				m.search.Focus()
+				return textinput.Blink
+			}
+		case "left", "h":
+			m.focus = m.prevTab(m.focus)
+		case "right", "l":
+			m.focus = m.nextTab(m.focus)
+		case "down", "j":
+			switch m.focus {
+			case focusThemes:
+				m.moveTheme(1)
+			case focusAbout:
+				m.aboutCursor = 2
+			}
+		case "up", "k":
+			switch m.focus {
+			case focusThemes:
+				m.moveTheme(-1)
+			case focusAbout:
+				m.aboutCursor = 1
+			}
+		case "enter", " ":
+			switch m.focus {
+			case focusThemes:
+				return m.applyThemeCmd()
+			case focusReset:
+				m.confirmReset = true
+				m.resetCursor = 0
+			case focusAbout:
+				return m.openAboutCmd(m.aboutCursor)
+			}
+		case "1":
+			if m.showThemes() {
+				m.focus = focusThemes
+			}
+		case "2":
+			if m.showReset() {
+				m.focus = focusReset
+			}
+		case "3":
+			if m.showUninstall() {
+				m.focus = focusUninstall
+			}
+		case "4":
+			if m.showAbout() {
+				m.focus = focusAbout
+			}
+		case "g":
+			if m.showAbout() {
+				m.focus = focusAbout
+				m.aboutCursor = 1
+				return m.openAboutCmd(1)
+			}
+		case "b":
+			if m.showAbout() {
+				m.focus = focusAbout
+				m.aboutCursor = 2
+				return m.openAboutCmd(2)
+			}
+		case "r":
+			if m.showReset() {
+				m.focus = focusReset
+				m.confirmReset = true
+				m.resetCursor = 0
+			}
 		}
-
-		var cmd tea.Cmd
-		m.search, cmd = m.search.Update(msg)
-		m.refilter()
-		return cmd
 	}
 	return nil
 }
@@ -439,16 +386,13 @@ func (m *settingsModel) updateConfirm(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "esc", "n", "q":
 		m.confirmReset = false
-		return nil
 	case "left", "h", "right", "l", "tab":
 		m.resetCursor = 1 - m.resetCursor
-		return nil
 	case "enter", " ":
 		if m.resetCursor == 1 {
 			return m.doReset()
 		}
 		m.confirmReset = false
-		return nil
 	case "y":
 		return m.doReset()
 	}
@@ -467,8 +411,8 @@ func (m *settingsModel) doReset() tea.Cmd {
 		m.flashOK = false
 		return nil
 	}
-	m.runCount = 0
-	m.flash = "Database reset — all saved test runs cleared"
+	m.refreshStats()
+	m.flash = "Saved test history cleared (theme kept)"
 	m.flashOK = true
 	return func() tea.Msg { return dbResetMsg{} }
 }
@@ -477,26 +421,20 @@ func (m *settingsModel) applyThemeCmd() tea.Cmd {
 	if len(m.themeNames) == 0 {
 		return nil
 	}
+	list := m.themeList()
+	if len(list) > 0 && !containsInt(list, m.themeIdx) {
+		m.themeIdx = list[0]
+	}
 	if m.themeIdx < 0 || m.themeIdx >= len(m.themeNames) {
 		m.themeIdx = 0
-	}
-	list := m.themeList()
-	if len(list) > 0 {
-		in := false
-		for _, fi := range list {
-			if fi == m.themeIdx {
-				in = true
-				break
-			}
-		}
-		if !in {
-			m.themeIdx = list[0]
-		}
 	}
 	name := m.themeNames[m.themeIdx]
 	if m.store != nil {
 		_ = m.store.SetSetting("theme", name)
 	}
+	t := apptheme.Get(name)
+	m.flash = "Theme set to " + t.Display
+	m.flashOK = true
 	return func() tea.Msg { return themeChangedMsg{name: name} }
 }
 
@@ -533,15 +471,29 @@ func (m *settingsModel) visibleSections() []settingsFocus {
 	return out
 }
 
+func (m *settingsModel) visibleTabs() []settingsFocus {
+	var out []settingsFocus
+	if m.showThemes() {
+		out = append(out, focusThemes)
+	}
+	if m.showReset() {
+		out = append(out, focusReset)
+	}
+	if m.showUninstall() {
+		out = append(out, focusUninstall)
+	}
+	if m.showAbout() {
+		out = append(out, focusAbout)
+	}
+	return out
+}
+
 func (m *settingsModel) nextSection(cur settingsFocus) settingsFocus {
 	secs := m.visibleSections()
 	for i, s := range secs {
 		if s == cur {
 			return secs[(i+1)%len(secs)]
 		}
-	}
-	if len(secs) > 1 {
-		return secs[1]
 	}
 	return focusSearch
 }
@@ -556,32 +508,46 @@ func (m *settingsModel) prevSection(cur settingsFocus) settingsFocus {
 	return focusSearch
 }
 
-func (m *settingsModel) cardWidth() int {
-	cardW := 72
-	if m.width > 0 && cardW > m.width-4 {
-		cardW = m.width - 4
+func (m *settingsModel) nextTab(cur settingsFocus) settingsFocus {
+	tabs := m.visibleTabs()
+	if len(tabs) == 0 {
+		return focusSearch
 	}
-	if cardW < 48 {
-		cardW = 48
+	for i, t := range tabs {
+		if t == cur {
+			return tabs[(i+1)%len(tabs)]
+		}
 	}
-	return cardW
+	return tabs[0]
 }
 
-// themeMaxShow: how many theme rows fit under title+search+tabs+footer.
+func (m *settingsModel) prevTab(cur settingsFocus) settingsFocus {
+	tabs := m.visibleTabs()
+	if len(tabs) == 0 {
+		return focusSearch
+	}
+	for i, t := range tabs {
+		if t == cur {
+			return tabs[(i-1+len(tabs))%len(tabs)]
+		}
+	}
+	return tabs[len(tabs)-1]
+}
+
+func (m *settingsModel) cardWidth() int {
+	w := 84
+	if m.width > 0 && w > m.width-4 {
+		w = m.width - 4
+	}
+	return max(w, 48)
+}
+
 func (m *settingsModel) themeMaxShow() int {
 	h := m.height
 	if h <= 0 {
 		h = 30
 	}
-	// compact title(1) + search(~5) + tabs(3) + footer(2) + themes chrome(4)
-	maxShow := h - 16
-	if maxShow < 5 {
-		maxShow = 5
-	}
-	if maxShow > 12 {
-		maxShow = 12
-	}
-	return maxShow
+	return max(5, min(h-17, 11))
 }
 
 func (m *settingsModel) View() string {
@@ -591,70 +557,115 @@ func (m *settingsModel) View() string {
 	m.styleSearch()
 
 	cardW := m.cardWidth()
-	h := m.height
-	if h <= 0 {
-		h = 30
-	}
-	w := m.width
-	if w <= 0 {
-		w = 80
-	}
+	w := max(m.width, 80)
+	h := max(m.height, 26)
 
-	// Always compact title — full logo makes the page too tall.
-	header := renderCompactHeader("Settings  ·  Tune riptide to your taste")
-
+	header := renderCompactBar(m.theme, "Settings", "Customize themes, data & info")
 	search := m.viewSearch(cardW)
-
-	// Section tabs — only ONE panel expanded (accordion).
 	tabs := m.viewTabs(cardW)
 	panel := m.viewActivePanel(cardW)
 
-	var flash string
+	parts := []string{header, "", search, tabs}
 	if m.flash != "" {
-		col := m.theme.Upload
+		col := lipgloss.TerminalColor(m.theme.DangerColor())
+		prefix := "✕ "
 		if m.flashOK {
 			col = m.theme.Highlight
+			prefix = "✓ "
 		}
-		flash = lipgloss.NewStyle().Foreground(col).Bold(true).Render(m.flash)
-	}
-
-	hl := lipgloss.NewStyle().Foreground(m.theme.Highlight).Bold(true)
-	mt := lipgloss.NewStyle().Foreground(m.theme.Muted)
-	hint := lipgloss.JoinHorizontal(lipgloss.Center,
-		hl.Render("1–4"), mt.Render(" panels  ·  "),
-		hl.Render("tab"), mt.Render(" next  ·  "),
-		hl.Render("enter"), mt.Render(" open  ·  "),
-		hl.Render("esc"), mt.Render(" menu"),
-	)
-
-	parts := []string{header, "", search, "", tabs}
-	if flash != "" {
-		parts = append(parts, flash)
+		parts = append(parts, lipgloss.NewStyle().Foreground(col).Background(m.theme.AppBg).Bold(true).Render(prefix+m.flash))
 	}
 	if panel != "" {
 		parts = append(parts, panel)
 	}
+
+	hint := renderKeyBar(m.theme,
+		keyHint{"/", "search"},
+		keyHint{"1–4", "tabs"},
+		keyHint{"↑↓", "browse"},
+		keyHint{"enter", "apply"},
+		keyHint{"esc", "menu"},
+	)
 	parts = append(parts, "", hint)
 
 	stack := lipgloss.JoinVertical(lipgloss.Center, parts...)
 	return apptheme.PaintScreen(m.theme, w, h, stack)
 }
 
-// viewTabs draws a single row of section chips. Active section is highlighted.
+func (m *settingsModel) viewSearch(w int) string {
+	focused := m.focus == focusSearch
+	border := lipgloss.TerminalColor(m.theme.Border)
+	if focused {
+		border = m.theme.AccentLat
+	}
+	bg := m.theme.Surface()
+	ink := m.theme.InkColor()
+	innerW := max(w-4, 24)
+
+	var label string
+	if focused {
+		label = chip(m.theme.AccentLat, ink, "/ Search")
+	} else {
+		label = subtleChip(apptheme.Blend(bg, m.theme.AccentLat, 0.14), m.theme.AccentLat, "/ Search")
+	}
+
+	m.search.Width = max(innerW-lipgloss.Width(label)-22, 12)
+	iv := lipgloss.NewStyle().Background(bg).Render(m.search.View())
+
+	meta := ""
+	if q := m.query(); q != "" {
+		n := 0
+		if m.showThemes() {
+			n += len(m.themeList())
+		}
+		if m.showReset() {
+			n++
+		}
+		if m.showUninstall() {
+			n++
+		}
+		if m.showAbout() {
+			n++
+		}
+		meta = fmt.Sprintf("%d match%s", n, pluralEs(n))
+	}
+	metaStyled := lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(meta)
+	sp := lipgloss.NewStyle().Background(bg).Render("  ")
+
+	left := label + sp + iv
+	pad := max(innerW-lipgloss.Width(left)-lipgloss.Width(metaStyled), 1)
+	row := fillLine(innerW, bg, left, lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", pad)), metaStyled)
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(border).
+		Background(bg).
+		Padding(0, 1).
+		Width(w).
+		Render(row)
+}
+
+func pluralEs(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "es"
+}
+
 func (m *settingsModel) viewTabs(w int) string {
-	bg := m.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
+	bg := m.theme.Surface()
+	ink := m.theme.InkColor()
 
 	type tab struct {
-		focus settingsFocus
-		label string
-		key   string
+		focus  settingsFocus
+		label  string
+		key    string
 		accent lipgloss.Color
-		show  bool
+		show   bool
 	}
 	tabs := []tab{
 		{focusThemes, "Themes", "1", m.theme.AccentDL, m.showThemes()},
-		{focusReset, "Reset DB", "2", m.theme.AccentUL, m.showReset()},
+		{focusReset, "Data", "2", m.theme.AccentUL, m.showReset()},
 		{focusUninstall, "Uninstall", "3", m.theme.AccentHL, m.showUninstall()},
 		{focusAbout, "About", "4", m.theme.AccentLat, m.showAbout()},
 	}
@@ -664,27 +675,17 @@ func (m *settingsModel) viewTabs(w int) string {
 		if !t.show {
 			continue
 		}
-		active := m.focus == t.focus
-		var chip string
-		if active {
-			chip = lipgloss.NewStyle().
-				Foreground(ink).Background(t.accent).Bold(true).
-				Padding(0, 1).
-				Render(t.key + " " + t.label)
+		if m.focus == t.focus {
+			chips = append(chips, chip(t.accent, ink, t.key+" "+t.label))
 		} else {
-			chip = lipgloss.NewStyle().
-				Foreground(t.accent).Background(bg).Bold(true).
-				Padding(0, 1).
-				Render(t.key + " " + t.label)
+			chips = append(chips, subtleChip(bg, t.accent, t.key+" "+t.label))
 		}
-		chips = append(chips, chip)
 	}
 	if len(chips) == 0 {
 		return ""
 	}
 
 	row := strings.Join(chips, lipgloss.NewStyle().Background(bg).Render("  "))
-	// Full-width bar so it reads as a toolbar
 	inner := lipgloss.PlaceHorizontal(w-4, lipgloss.Left, row, lipgloss.WithWhitespaceBackground(bg))
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -695,9 +696,7 @@ func (m *settingsModel) viewTabs(w int) string {
 		Render(inner)
 }
 
-// viewActivePanel renders only the focused section body (accordion).
 func (m *settingsModel) viewActivePanel(w int) string {
-	// When search is focused, show themes as the default panel (or first match).
 	switch {
 	case m.focus == focusThemes && m.showThemes():
 		return m.viewThemes(w)
@@ -708,7 +707,6 @@ func (m *settingsModel) viewActivePanel(w int) string {
 	case m.focus == focusAbout && m.showAbout():
 		return m.viewAbout(w)
 	case m.focus == focusSearch:
-		// Preview first available panel under search
 		if m.showThemes() {
 			return m.viewThemes(w)
 		}
@@ -721,7 +719,7 @@ func (m *settingsModel) viewActivePanel(w int) string {
 		if m.showAbout() {
 			return m.viewAbout(w)
 		}
-		bg := m.theme.MenuIdleFill
+		bg := m.theme.Surface()
 		return lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(m.theme.Border).
@@ -729,102 +727,34 @@ func (m *settingsModel) viewActivePanel(w int) string {
 			Foreground(m.theme.Muted).
 			Padding(1, 2).
 			Width(w).
-			Render("No settings match “" + m.search.Value() + "”  ·  esc to clear")
+			Render("No settings match “" + m.search.Value() + "”  ·  press esc to clear")
 	}
 	return ""
 }
 
-func (m *settingsModel) viewSearch(w int) string {
-	focused := m.focus == focusSearch
-	var border lipgloss.TerminalColor = m.theme.Border
-	if focused {
-		border = m.theme.AccentLat
-	}
-	bg := m.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
-	innerW := w - 4
-	if innerW < 20 {
-		innerW = 20
-	}
-
-	line := func(parts ...string) string {
-		return lipgloss.NewStyle().Width(innerW).Background(bg).Inline(true).
-			Render(strings.Join(parts, ""))
-	}
-
-	chip := lipgloss.NewStyle().
-		Foreground(ink).Background(m.theme.AccentLat).Bold(true).Padding(0, 1).
-		Render("⌕ Search")
-	if !focused {
-		chip = lipgloss.NewStyle().
-			Foreground(m.theme.AccentLat).Background(bg).Bold(true).Padding(0, 1).
-			Render("⌕ Search")
-	}
-
-	meta := "filter themes & sections"
-	if q := m.query(); q != "" {
-		n := 0
-		if m.showThemes() {
-			n += len(m.themeList())
-		}
-		if m.showReset() {
-			n++
-		}
-		if m.showUninstall() {
-			n++
-		}
-		meta = fmt.Sprintf("%d match(es)  ·  enter to jump", n)
-	}
-
-	m.search.Width = innerW - 2
-	if m.search.Width < 8 {
-		m.search.Width = 8
-	}
-	iv := lipgloss.NewStyle().Background(bg).Render(m.search.View())
-	inputLine := lipgloss.PlaceHorizontal(
-		innerW, lipgloss.Left, iv,
-		lipgloss.WithWhitespaceBackground(bg),
-	)
-
-	body := strings.Join([]string{
-		line(chip, lipgloss.NewStyle().Background(bg).Render("  "),
-			lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(meta)),
-		inputLine,
-	}, "\n")
-
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(border).
-		Background(bg).
-		Padding(0, 1).
-		Width(w).
-		Render(body)
-}
-
 func (m *settingsModel) viewThemes(w int) string {
-	focused := m.focus == focusThemes || m.focus == focusSearch
-	var border lipgloss.TerminalColor = m.theme.Border
+	border := lipgloss.TerminalColor(m.theme.Border)
 	if m.focus == focusThemes {
 		border = m.theme.AccentDL
 	}
-	bg := m.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
+	bg := m.theme.Surface()
+	ink := m.theme.InkColor()
+	innerW := max(w-4, 30)
 
-	title := lipgloss.NewStyle().
-		Foreground(ink).Background(m.theme.AccentDL).Bold(true).Padding(0, 1).
-		Render("Themes")
+	showPreview := innerW >= 68
+	listW := innerW
+	previewW := 0
+	if showPreview {
+		previewW = 28
+		listW = innerW - previewW - 2
+	}
+
+	title := chip(m.theme.AccentDL, ink, "Themes")
 	sub := lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).
-		Render(fmt.Sprintf("  %d · active: %s  ·  ↑↓ browse  enter apply", len(m.themeNames), m.theme.Display))
-
-	var rows []string
-	rows = append(rows, title+sub)
-	rows = append(rows, lipgloss.NewStyle().Foreground(m.theme.Border).Background(bg).Render(strings.Repeat("─", min(w-4, 56))))
+		Render(fmt.Sprintf("  %d palettes  ·  active: %s", len(m.themeNames), m.theme.Display))
 
 	list := m.themeList()
-	maxShow := m.themeMaxShow()
-	if len(list) < maxShow {
-		maxShow = len(list)
-	}
+	maxShow := min(m.themeMaxShow(), len(list))
 	selPos := 0
 	for i, fi := range list {
 		if fi == m.themeIdx {
@@ -834,21 +764,17 @@ func (m *settingsModel) viewThemes(w int) string {
 	}
 	start := 0
 	if len(list) > maxShow {
-		start = selPos - maxShow/2
-		if start < 0 {
-			start = 0
-		}
-		if start+maxShow > len(list) {
-			start = len(list) - maxShow
-		}
+		start = clampInt(selPos-maxShow/2, 0, len(list)-maxShow)
 	}
 
+	var listRows []string
 	if len(list) == 0 {
-		rows = append(rows, lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render("  No themes match"))
+		listRows = append(listRows, fillLine(listW, bg, lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render("No themes match.")))
 	} else {
 		if start > 0 {
-			rows = append(rows, lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).
-				Render(fmt.Sprintf("  ↑ %d more", start)))
+			listRows = append(listRows, fillLine(listW, bg,
+				lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(fmt.Sprintf("  ↑ %d more", start)),
+			))
 		}
 		for i := start; i < start+maxShow && i < len(list); i++ {
 			fi := list[i]
@@ -856,39 +782,61 @@ func (m *settingsModel) viewThemes(w int) string {
 			selected := fi == m.themeIdx
 			active := t.Name == m.theme.Name
 
+			rowBG := bg
 			marker := "  "
 			if selected {
-				marker = "› "
+				rowBG = m.theme.MenuSelectSet
+				marker = "▸ "
 			}
 			name := t.Display
 			if active {
-				name += "  ✓"
+				name += " ✓"
 			}
 
-			rowBG := bg
-			if selected && focused {
-				rowBG = m.theme.MenuSelectSet
+			swatches := lipgloss.NewStyle().Foreground(t.AccentDL).Background(rowBG).Render("●") +
+				lipgloss.NewStyle().Foreground(t.AccentUL).Background(rowBG).Render("●") +
+				lipgloss.NewStyle().Foreground(t.AccentLat).Background(rowBG).Render("●") +
+				lipgloss.NewStyle().Foreground(t.AccentHL).Background(rowBG).Render("●")
+
+			nameW := 15
+			tagW := max(listW-nameW-9, 0)
+			tagPart := ""
+			if tagW >= 8 {
+				tagPart = lipgloss.NewStyle().Foreground(m.theme.Muted).Background(rowBG).Render("  " + truncate(t.Tagline, tagW-2))
 			}
-			row := lipgloss.NewStyle().Background(rowBG).Width(w - 4).Render(
-				lipgloss.NewStyle().Background(rowBG).Render(marker) +
-					lipgloss.NewStyle().Foreground(t.AccentDL).Background(rowBG).Bold(selected).Width(14).Render(name) +
-					" " +
-					lipgloss.NewStyle().Foreground(t.AccentDL).Background(rowBG).Render("●") +
-					lipgloss.NewStyle().Foreground(t.AccentUL).Background(rowBG).Render("●") +
-					lipgloss.NewStyle().Foreground(t.AccentLat).Background(rowBG).Render("●") +
-					lipgloss.NewStyle().Foreground(t.AccentHL).Background(rowBG).Render("●") +
-					lipgloss.NewStyle().Foreground(m.theme.Muted).Background(rowBG).Render("  "+t.Tagline),
+
+			row := fillLine(listW, rowBG,
+				lipgloss.NewStyle().Foreground(t.AccentDL).Background(rowBG).Bold(selected).Render(marker),
+				lipgloss.NewStyle().Foreground(t.AccentDL).Background(rowBG).Bold(selected).Render(padRight(name, nameW)),
+				swatches,
+				tagPart,
 			)
-			rows = append(rows, row)
+			listRows = append(listRows, row)
 		}
-		end := start + maxShow
-		if end < len(list) {
-			rows = append(rows, lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).
-				Render(fmt.Sprintf("  ↓ %d more", len(list)-end)))
+		if end := start + maxShow; end < len(list) {
+			listRows = append(listRows, fillLine(listW, bg,
+				lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(fmt.Sprintf("  ↓ %d more", len(list)-end)),
+			))
 		}
 	}
 
-	body := strings.Join(rows, "\n")
+	leftCol := strings.Join(listRows, "\n")
+	var content string
+	if showPreview && m.themeIdx >= 0 && m.themeIdx < len(m.themeNames) {
+		pt := apptheme.Get(m.themeNames[m.themeIdx])
+		preview := renderThemePreview(pt, previewW)
+		gap := lipgloss.NewStyle().Background(bg).Width(2).Render("  ")
+		content = lipgloss.JoinHorizontal(lipgloss.Top, leftCol, gap, preview)
+	} else {
+		content = leftCol
+	}
+
+	body := strings.Join([]string{
+		fillLine(innerW, bg, title, sub),
+		fillLine(innerW, bg, lipgloss.NewStyle().Foreground(m.theme.Border).Background(bg).Render(strings.Repeat("─", innerW))),
+		content,
+	}, "\n")
+
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(border).
@@ -898,35 +846,93 @@ func (m *settingsModel) viewThemes(w int) string {
 		Render(body)
 }
 
+// renderThemePreview draws a miniature card rendered in the candidate theme's
+// own colors so users can preview before pressing Enter.
+func renderThemePreview(pt apptheme.Theme, width int) string {
+	bg := pt.AppBg
+	ink := pt.InkColor()
+	innerW := max(width-4, 18)
+
+	bars := []string{"▁", "▃", "▅", "▆", "█", "▇", "▅", "▆", "█", "▇", "▆", "█"}
+	var dlWave, ulWave strings.Builder
+	for i, ch := range bars {
+		frac := float64(i) / float64(len(bars)-1)
+		dlCol := apptheme.Blend(pt.GraphDownBottom, pt.GraphDownTop, frac)
+		ulCol := apptheme.Blend(pt.GraphUpBottom, pt.GraphUpTop, frac)
+		dlWave.WriteString(lipgloss.NewStyle().Foreground(dlCol).Background(bg).Render(ch))
+		ulWave.WriteString(lipgloss.NewStyle().Foreground(ulCol).Background(bg).Render(ch))
+	}
+
+	rows := []string{
+		fillLine(innerW, bg, chip(pt.AccentDL, ink, pt.Display)),
+		fillLine(innerW, bg, lipgloss.NewStyle().Foreground(pt.Muted).Background(bg).Render(truncate(pt.Tagline, innerW))),
+		fillLine(innerW, bg, lipgloss.NewStyle().Foreground(pt.Border).Background(bg).Render(strings.Repeat("─", innerW))),
+		fillLine(innerW, bg,
+			lipgloss.NewStyle().Foreground(pt.Download).Background(bg).Bold(true).Render("↓ 248.4"),
+			lipgloss.NewStyle().Foreground(pt.Muted).Background(bg).Render(" Mbps"),
+		),
+		fillLine(innerW, bg, dlWave.String()),
+		fillLine(innerW, bg,
+			lipgloss.NewStyle().Foreground(pt.Upload).Background(bg).Bold(true).Render("↑  42.1"),
+			lipgloss.NewStyle().Foreground(pt.Muted).Background(bg).Render(" Mbps"),
+		),
+		fillLine(innerW, bg, ulWave.String()),
+		fillLine(innerW, bg,
+			lipgloss.NewStyle().Foreground(pt.Latency).Background(bg).Bold(true).Render("◷ 11 ms"),
+			lipgloss.NewStyle().Background(bg).Render("   "),
+			lipgloss.NewStyle().Foreground(pt.Highlight).Background(bg).Bold(true).Render("✓ ready"),
+		),
+	}
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(pt.AccentDL).
+		Background(bg).
+		Padding(0, 1).
+		Width(width).
+		Render(strings.Join(rows, "\n"))
+}
+
 func (m *settingsModel) viewReset(w int) string {
-	var border lipgloss.TerminalColor = m.theme.Border
+	border := lipgloss.TerminalColor(m.theme.Border)
 	if m.focus == focusReset {
-		border = m.theme.Upload
+		border = m.theme.AccentUL
 	}
-	bg := m.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
+	bg := m.theme.Surface()
+	ink := m.theme.InkColor()
+	innerW := max(w-4, 30)
 
-	title := lipgloss.NewStyle().
-		Foreground(ink).Background(m.theme.AccentUL).Bold(true).Padding(0, 1).
-		Render("Reset database")
-
-	lines := []string{
-		title,
-		"",
-		lipgloss.NewStyle().Foreground(m.theme.Foreground).Background(bg).Render("Wipe all saved speed-test runs."),
-		lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render("Theme preference is kept. Cannot be undone."),
-		"",
-		lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(fmt.Sprintf("Database  %s", truncate(m.dbPath, w-16))),
-		lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render(fmt.Sprintf("Saved runs  %d", m.runCount)),
-		"",
+	fg := func(c lipgloss.TerminalColor, bold bool) lipgloss.Style {
+		s := lipgloss.NewStyle().Foreground(c).Background(bg)
+		if bold {
+			s = s.Bold(true)
+		}
+		return s
 	}
+
+	avgLine := "No saved runs yet"
+	if m.avg.Count > 0 {
+		avgLine = fmt.Sprintf("↓ %.1f Mbps  ·  ↑ %.1f Mbps  ·  ◷ %.0f ms", m.avg.DownloadMbps, m.avg.UploadMbps, m.avg.PingMs)
+	}
+
 	var btn string
 	if m.focus == focusReset {
-		btn = lipgloss.NewStyle().Foreground(ink).Background(m.theme.AccentUL).Bold(true).Padding(0, 1).Render("Reset all runs  ↵")
+		btn = chip(m.theme.AccentUL, ink, "Reset saved history  ↵")
 	} else {
-		btn = lipgloss.NewStyle().Foreground(m.theme.Upload).Background(bg).Bold(true).Render("  Reset all runs  ")
+		btn = subtleChip(apptheme.Blend(bg, m.theme.AccentUL, 0.14), m.theme.AccentUL, "Reset saved history")
 	}
-	lines = append(lines, btn)
+
+	lines := []string{
+		fillLine(innerW, bg, chip(m.theme.AccentUL, ink, "Data & History")),
+		fillLine(innerW, bg, fg(m.theme.Border, false).Render(strings.Repeat("─", innerW))),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Database   "), fg(m.theme.Foreground, false).Render(truncate(m.dbPath, innerW-12))),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Saved runs "), fg(m.theme.Foreground, true).Render(fmt.Sprintf("%d", m.runCount))),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Average    "), fg(m.theme.Download, false).Render(avgLine)),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Wipes all saved runs while keeping your selected theme.")),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, btn),
+	}
 
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -938,53 +944,14 @@ func (m *settingsModel) viewReset(w int) string {
 }
 
 func (m *settingsModel) viewUninstall(w int) string {
-	var border lipgloss.TerminalColor = m.theme.Border
+	border := lipgloss.TerminalColor(m.theme.Border)
 	if m.focus == focusUninstall {
 		border = m.theme.AccentHL
 	}
-	bg := m.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
-	muted := lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg)
-	code := lipgloss.NewStyle().Foreground(m.theme.Download).Background(bg).Bold(true)
-	fg := lipgloss.NewStyle().Foreground(m.theme.Foreground).Background(bg)
+	bg := m.theme.Surface()
+	ink := m.theme.InkColor()
+	innerW := max(w-4, 30)
 
-	title := lipgloss.NewStyle().
-		Foreground(ink).Background(m.theme.AccentHL).Bold(true).Padding(0, 1).
-		Render("Uninstall")
-
-	// Compact copy so it fits with title + tabs on one screen.
-	lines := []string{
-		title,
-		"",
-		fg.Render("Linux / WSL"),
-		code.Render("  curl -fsSL …/uninstall.sh | sh"),
-		"",
-		fg.Render("Manual"),
-		code.Render("  rm -f \"$(command -v riptide)\""),
-		code.Render("  del %USERPROFILE%\\go\\bin\\riptide.exe"),
-		"",
-		muted.Render("Does not touch Go, PATH, or riptide.db."),
-		muted.Render("Clear history first via Reset DB if you want."),
-	}
-
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(border).
-		Background(bg).
-		Padding(1, 1).
-		Width(w).
-		Render(strings.Join(lines, "\n"))
-}
-
-func (m *settingsModel) viewConfirm() string {
-	bg := m.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
-	const innerW = 50
-
-	line := func(parts ...string) string {
-		return lipgloss.NewStyle().Width(innerW).Background(bg).Inline(true).
-			Render(strings.Join(parts, ""))
-	}
 	fg := func(c lipgloss.TerminalColor, bold bool) lipgloss.Style {
 		s := lipgloss.NewStyle().Foreground(c).Background(bg)
 		if bold {
@@ -993,89 +960,18 @@ func (m *settingsModel) viewConfirm() string {
 		return s
 	}
 
-	title := lipgloss.NewStyle().
-		Foreground(ink).Background(m.theme.AccentUL).Bold(true).Padding(0, 1).
-		Render("Confirm reset")
-
-	body := strings.Join([]string{
-		line(title),
-		line(""),
-		line(fg(m.theme.Foreground, true).Render("Delete all saved test runs?")),
-		line(""),
-		line(fg(m.theme.Muted, false).Render(fmt.Sprintf("This will permanently remove %d run(s)", m.runCount))),
-		line(fg(m.theme.Muted, false).Render(truncate(m.dbPath, 48))),
-		line(""),
-		line(fg(m.theme.Muted, false).Render("Kept: theme  ·  Removed: all history")),
-		line(""),
-		line(m.confirmButtons()),
-		line(""),
-		line(fg(m.theme.Muted, false).Render("←/→  ·  y confirm  ·  n / esc cancel")),
-	}, "\n")
-
-	panel := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(m.theme.Upload).
-		Background(bg).
-		Padding(1, 2).
-		Width(innerW + 4).
-		Render(body)
-
-	return apptheme.PaintScreen(m.theme, m.width, m.height, panel)
-}
-
-func (m *settingsModel) confirmButtons() string {
-	ink := lipgloss.Color("#0a0e14")
-	bg := m.theme.MenuIdleFill
-	var cancel, confirm string
-	if m.resetCursor == 0 {
-		cancel = lipgloss.NewStyle().Foreground(ink).Background(m.theme.AccentHL).Bold(true).Padding(0, 1).Render("Cancel")
-		confirm = lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Padding(0, 1).Render("Yes, reset")
-	} else {
-		cancel = lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Padding(0, 1).Render("Cancel")
-		confirm = lipgloss.NewStyle().Foreground(ink).Background(m.theme.AccentUL).Bold(true).Padding(0, 1).Render("Yes, reset")
-	}
-	return cancel + "  " + confirm
-}
-
-func (m *settingsModel) viewAbout(w int) string {
-	var border lipgloss.TerminalColor = m.theme.Border
-	if m.focus == focusAbout {
-		border = m.theme.AccentLat
-	}
-	bg := m.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
-	muted := lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg)
-	fg := lipgloss.NewStyle().Foreground(m.theme.Foreground).Background(bg)
-	code := lipgloss.NewStyle().Foreground(m.theme.Download).Background(bg)
-
-	title := lipgloss.NewStyle().
-		Foreground(ink).Background(m.theme.AccentLat).Bold(true).Padding(0, 1).
-		Render("About riptide")
-
-	ver := displayVer(m.version)
-	verLine := fg.Render("Version  ") + code.Render(ver)
-
-	ghBtn := m.aboutLinkButton(1, "GitHub  ★ star", aboutGitHubURL, m.theme.AccentDL)
-	bmcBtn := m.aboutLinkButton(2, "Buy me a coffee  ☕", aboutBMCURL, m.theme.AccentUL)
-
-	var hint string
-	if m.focus == focusAbout {
-		hint = muted.Render("enter open support  ·  ↑↓ choose  ·  esc back")
-	} else {
-		hint = muted.Render("press 4 or tab to focus")
-	}
-
 	lines := []string{
-		title,
-		"",
-		verLine,
-		fg.Render("Free & open source · MIT licensed"),
-		"",
-		ghBtn,
-		bmcBtn,
-		"",
-		hint,
+		fillLine(innerW, bg, chip(m.theme.AccentHL, ink, "Uninstall")),
+		fillLine(innerW, bg, fg(m.theme.Border, false).Render(strings.Repeat("─", innerW))),
+		fillLine(innerW, bg, fg(m.theme.Foreground, true).Render("Linux / macOS")),
+		fillLine(innerW, bg, fg(m.theme.Download, true).Render("  curl -fsSL https://raw.githubusercontent.com/Foxemsx/riptide/main/uninstall.sh | sh")),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, fg(m.theme.Foreground, true).Render("Windows (PowerShell)")),
+		fillLine(innerW, bg, fg(m.theme.Download, true).Render("  irm https://raw.githubusercontent.com/Foxemsx/riptide/main/uninstall.ps1 | iex")),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Pass --purge (or -Purge) to also remove config and riptide.db.")),
 	}
+
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(border).
@@ -1085,31 +981,114 @@ func (m *settingsModel) viewAbout(w int) string {
 		Render(strings.Join(lines, "\n"))
 }
 
-// aboutLinkButton renders one clickable (OSC 8) support link as a chip.
-func (m *settingsModel) aboutLinkButton(slot int, label string, url string, accent lipgloss.Color) string {
-	bg := m.theme.MenuIdleFill
-	ink := lipgloss.Color("#0a0e14")
-	hover := m.focus == focusAbout && m.aboutHover == slot
-	var btn string
-	if hover {
-		btn = lipgloss.NewStyle().Foreground(ink).Background(accent).Bold(true).Padding(0, 1).Render(label)
-	} else {
-		btn = lipgloss.NewStyle().Foreground(accent).Background(bg).Bold(true).Render("  " + label)
+func (m *settingsModel) viewAbout(w int) string {
+	border := lipgloss.TerminalColor(m.theme.Border)
+	if m.focus == focusAbout {
+		border = m.theme.AccentLat
 	}
-	return btn
+	bg := m.theme.Surface()
+	ink := m.theme.InkColor()
+	innerW := max(w-4, 30)
+
+	fg := func(c lipgloss.TerminalColor, bold bool) lipgloss.Style {
+		s := lipgloss.NewStyle().Foreground(c).Background(bg)
+		if bold {
+			s = s.Bold(true)
+		}
+		return s
+	}
+
+	ghBtn := m.aboutLinkButton(1, "GitHub  ★ star repository", aboutGitHubURL, m.theme.AccentDL)
+	bmcBtn := m.aboutLinkButton(2, "Buy me a coffee  ☕", aboutBMCURL, m.theme.AccentUL)
+
+	lines := []string{
+		fillLine(innerW, bg, chip(m.theme.AccentLat, ink, "About Riptide")),
+		fillLine(innerW, bg, fg(m.theme.Border, false).Render(strings.Repeat("─", innerW))),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Version  "), fg(m.theme.Download, true).Render(displayVer(m.version))),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("License  "), fg(m.theme.Foreground, false).Render("MIT · Free & open source")),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, ghBtn),
+		fillLine(innerW, bg, bmcBtn),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("↑↓ choose  ·  enter open  ·  g github  ·  b coffee")),
+	}
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(border).
+		Background(bg).
+		Padding(1, 1).
+		Width(w).
+		Render(strings.Join(lines, "\n"))
 }
 
-// openAboutCmd opens the link for the given slot (1 = github, 2 = bmc).
+func (m *settingsModel) aboutLinkButton(slot int, label, url string, accent lipgloss.Color) string {
+	bg := m.theme.Surface()
+	ink := m.theme.InkColor()
+	active := m.focus == focusAbout && m.aboutCursor == slot
+	var btn string
+	if active {
+		btn = chip(accent, ink, "▸ "+label)
+	} else {
+		btn = subtleChip(bg, accent, "  "+label)
+	}
+	return hyperlink(url, btn)
+}
+
 func (m *settingsModel) openAboutCmd(slot int) tea.Cmd {
 	url := aboutBMCURL
 	if slot == 1 {
 		url = aboutGitHubURL
 	}
-	u := url
 	return func() tea.Msg {
-		_ = openURL(u)
+		_ = openURL(url)
 		return nil
 	}
+}
+
+func (m *settingsModel) viewConfirm() string {
+	bg := m.theme.Surface()
+	ink := m.theme.InkColor()
+	const innerW = 48
+
+	fg := func(c lipgloss.TerminalColor, bold bool) lipgloss.Style {
+		s := lipgloss.NewStyle().Foreground(c).Background(bg)
+		if bold {
+			s = s.Bold(true)
+		}
+		return s
+	}
+
+	var cancelBtn, confirmBtn string
+	if m.resetCursor == 0 {
+		cancelBtn = chip(m.theme.AccentHL, ink, "Cancel")
+		confirmBtn = subtleChip(bg, m.theme.Muted, "Yes, wipe history")
+	} else {
+		cancelBtn = subtleChip(bg, m.theme.Muted, "Cancel")
+		confirmBtn = chip(m.theme.DangerColor(), ink, "Yes, wipe history")
+	}
+
+	body := []string{
+		fillLine(innerW, bg, chip(m.theme.DangerColor(), ink, "Confirm reset")),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, fg(m.theme.Foreground, true).Render("Delete all saved speed-test runs?")),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render(fmt.Sprintf("%d saved run%s will be permanently removed.", m.runCount, plural(m.runCount)))),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("Your active theme preference is preserved.")),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, cancelBtn, lipgloss.NewStyle().Background(bg).Render("  "), confirmBtn),
+		fillLine(innerW, bg, ""),
+		fillLine(innerW, bg, fg(m.theme.Muted, false).Render("←/→ select  ·  y confirm  ·  n / esc cancel")),
+	}
+
+	panel := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(m.theme.DangerColor()).
+		Background(bg).
+		Padding(1, 2).
+		Width(innerW + 4).
+		Render(strings.Join(body, "\n"))
+
+	return apptheme.PaintScreen(m.theme, m.width, m.height, panel)
 }
 
 func (m *settingsModel) applyTheme(t apptheme.Theme) {
@@ -1121,4 +1100,14 @@ func (m *settingsModel) applyTheme(t apptheme.Theme) {
 			break
 		}
 	}
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }

@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -10,12 +11,40 @@ import (
 	apptheme "github.com/Foxemsx/riptide/internal/theme"
 )
 
-// App is the top-level Bubble Tea model and the screen router.
+// Mode identifies the initial screen when launching Riptide.
+type Mode string
+
+const (
+	ModeMenu     Mode = "menu"
+	ModeSpeed    Mode = "speed"
+	ModeMonitor  Mode = "monitor"
+	ModeSettings Mode = "settings"
+)
+
+// ParseMode parses a CLI mode name, returning an error on unknown values.
+func ParseMode(s string) (Mode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "menu":
+		return ModeMenu, nil
+	case "speed", "test", "speedtest":
+		return ModeSpeed, nil
+	case "monitor", "bandwidth", "bw":
+		return ModeMonitor, nil
+	case "settings", "config":
+		return ModeSettings, nil
+	default:
+		return "", fmt.Errorf("unknown mode %q (expected menu, speed, monitor, or settings)", s)
+	}
+}
+
+// App is the top-level Bubble Tea model and screen router.
 type App struct {
-	theme   apptheme.Theme
-	compact bool
-	store   *db.Store
-	version string
+	theme       apptheme.Theme
+	compact     bool
+	store       *db.Store
+	version     string
+	startScreen screenID
+	isTTY       bool
 
 	width  int
 	height int
@@ -26,29 +55,56 @@ type App struct {
 	monitor  *monitorModel
 	settings *settingsModel
 
-	// cached history for the speed-test screen
 	history []db.TestRun
 }
 
-// NewApp builds the root model for the riptide TUI.
+// NewApp creates the root Riptide model starting at the main menu.
 func NewApp(t apptheme.Theme, compact bool, store *db.Store, version string) *App {
+	return NewAppWithMode(t, compact, store, version, ModeMenu)
+}
+
+// NewAppWithMode creates the root Riptide model starting at the requested mode.
+func NewAppWithMode(t apptheme.Theme, compact bool, store *db.Store, version string, mode Mode) *App {
 	if version == "" {
 		version = "dev"
 	}
+	start := screenMenu
+	switch mode {
+	case ModeSpeed:
+		start = screenTest
+	case ModeMonitor:
+		start = screenMonitor
+	case ModeSettings:
+		start = screenSettings
+	}
 	a := &App{
-		theme:   t,
-		compact: compact,
-		store:   store,
-		version: version,
-		screen:  screenMenu,
-		menu:    newMenuModel(t, compact, version),
+		theme:       t,
+		compact:     compact,
+		store:       store,
+		version:     version,
+		startScreen: start,
+		isTTY:       stdoutIsTTY(),
+		screen:      screenMenu,
+		menu:        newMenuModel(t, compact, version),
 	}
 	a.reloadHistory()
 	return a
 }
 
+func stdoutIsTTY() bool {
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
 func (a *App) Init() tea.Cmd {
-	return a.menu.Init()
+	menuCmd := a.menu.Init()
+	if a.startScreen != screenMenu {
+		return tea.Batch(menuCmd, a.enter(a.startScreen))
+	}
+	return menuCmd
 }
 
 func (a *App) reloadHistory() {
@@ -64,14 +120,8 @@ func (a *App) reloadHistory() {
 	a.history = runs
 }
 
-// enter builds (lazily) and starts the chosen sub-screen.
 func (a *App) enter(s screenID) tea.Cmd {
-	if a.test != nil && a.test.cancel != nil {
-		a.test.cancel()
-	}
-	if a.monitor != nil && a.monitor.cancel != nil {
-		a.monitor.cancel()
-	}
+	a.cancelActive()
 
 	switch s {
 	case screenTest:
@@ -106,7 +156,9 @@ func (a *App) enter(s screenID) tea.Cmd {
 func (a *App) applyTheme(name string) {
 	t := apptheme.Get(name)
 	a.theme = t
-	fmt.Fprint(os.Stdout, "\x1b]11;"+t.HexBG()+"\a")
+	if a.isTTY {
+		fmt.Fprint(os.Stdout, "\x1b]11;"+t.HexBG()+"\a\x1b]10;"+t.HexFG()+"\a")
+	}
 	if a.menu != nil {
 		a.menu.applyTheme(t)
 	}
@@ -150,41 +202,24 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
-			a.quitAll()
+			a.cancelActive()
 			return a, tea.Quit
 		}
-		if msg.String() == "t" {
-			if a.screen == screenSettings && a.settings != nil && a.settings.focus == focusSearch {
-				// fall through — typing in search
-			} else if a.screen == screenTest && a.test != nil && a.test.savePrompt.active {
-				// fall through — naming a run
-			} else {
-				a.compact = !a.compact
-				if a.menu != nil {
-					a.menu.compact = a.compact
-				}
-				if a.test != nil {
-					a.test.compact = a.compact
-				}
-				if a.monitor != nil {
-					a.monitor.compact = a.compact
-				}
-				if a.settings != nil {
-					a.settings.compact = a.compact
-				}
-				return a, nil
+		if msg.String() == "t" && !a.isTypingInput() {
+			a.compact = !a.compact
+			if a.menu != nil {
+				a.menu.compact = a.compact
 			}
-		}
-		if a.screen != screenMenu && a.screen != screenSettings && (msg.String() == "esc" || msg.String() == "m") {
-			if a.screen == screenTest && a.test != nil && a.test.savePrompt.active {
-				// fall through
-			} else {
-				a.backToMenu()
-				return a, nil
+			if a.test != nil {
+				a.test.compact = a.compact
 			}
-		}
-		if a.screen == screenMenu && msg.String() == "q" {
-			return a, tea.Quit
+			if a.monitor != nil {
+				a.monitor.compact = a.compact
+			}
+			if a.settings != nil {
+				a.settings.compact = a.compact
+			}
+			return a, nil
 		}
 
 	case menuSelectMsg:
@@ -202,6 +237,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.reloadHistory()
 		if a.test != nil {
 			a.test.history = a.history
+			a.test.loadAverages()
 		}
 		return a, nil
 
@@ -227,13 +263,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return a, nil
+
+	case updateCheckMsg:
+		if a.menu != nil {
+			a.menu.Update(msg)
+		}
+		return a, nil
 	}
 
 	switch a.screen {
 	case screenMenu:
 		cmd, quit := a.menu.Update(msg)
 		if quit {
-			a.quitAll()
+			a.cancelActive()
 			return a, tea.Quit
 		}
 		return a, cmd
@@ -241,36 +283,48 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.test == nil {
 			return a, nil
 		}
-		cmd, _ := a.test.Update(msg)
+		cmd, quit := a.test.Update(msg)
+		if quit {
+			a.cancelActive()
+			return a, tea.Quit
+		}
 		return a, cmd
 	case screenMonitor:
 		if a.monitor == nil {
 			return a, nil
 		}
-		cmd, _ := a.monitor.Update(msg)
+		cmd, quit := a.monitor.Update(msg)
+		if quit {
+			a.cancelActive()
+			return a, tea.Quit
+		}
 		return a, cmd
 	case screenSettings:
 		if a.settings == nil {
 			return a, nil
 		}
-		cmd := a.settings.Update(msg)
-		return a, cmd
+		return a, a.settings.Update(msg)
 	}
 	return a, nil
 }
 
+func (a *App) isTypingInput() bool {
+	if a.screen == screenSettings && a.settings != nil && a.settings.focus == focusSearch {
+		return true
+	}
+	if a.screen == screenTest && a.test != nil && a.test.savePrompt.active {
+		return true
+	}
+	return false
+}
+
 func (a *App) backToMenu() {
-	if a.test != nil && a.test.cancel != nil {
-		a.test.cancel()
-	}
-	if a.monitor != nil && a.monitor.cancel != nil {
-		a.monitor.cancel()
-	}
+	a.cancelActive()
 	a.reloadHistory()
 	a.screen = screenMenu
 }
 
-func (a *App) quitAll() {
+func (a *App) cancelActive() {
 	if a.test != nil && a.test.cancel != nil {
 		a.test.cancel()
 	}
@@ -282,27 +336,24 @@ func (a *App) quitAll() {
 func (a *App) View() string {
 	switch a.screen {
 	case screenTest:
-		if a.test == nil {
-			return ""
+		if a.test != nil {
+			return a.test.View()
 		}
-		return a.test.View()
 	case screenMonitor:
-		if a.monitor == nil {
-			return ""
+		if a.monitor != nil {
+			return a.monitor.View()
 		}
-		return a.monitor.View()
 	case screenSettings:
-		if a.settings == nil {
-			return ""
+		if a.settings != nil {
+			return a.settings.View()
 		}
-		return a.settings.View()
-	default:
-		return a.menu.View()
 	}
+	return a.menu.View()
 }
 
-// Close releases the database handle.
+// Close cancels background work and closes the SQLite handle.
 func (a *App) Close() {
+	a.cancelActive()
 	if a.store != nil {
 		_ = a.store.Close()
 	}
