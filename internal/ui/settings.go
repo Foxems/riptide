@@ -743,10 +743,10 @@ func (m *settingsModel) viewThemes(w int) string {
 
 	showPreview := innerW >= 68
 	listW := innerW
-	previewW := 0
+	previewOuterW := 0
 	if showPreview {
-		previewW = 28
-		listW = innerW - previewW - 2
+		previewOuterW = 30
+		listW = innerW - previewOuterW - 2
 	}
 
 	title := chip(m.theme.AccentDL, ink, "Themes")
@@ -824,7 +824,7 @@ func (m *settingsModel) viewThemes(w int) string {
 	var content string
 	if showPreview && m.themeIdx >= 0 && m.themeIdx < len(m.themeNames) {
 		pt := apptheme.Get(m.themeNames[m.themeIdx])
-		preview := renderThemePreview(pt, previewW)
+		preview := renderThemePreview(pt, previewOuterW)
 		gap := lipgloss.NewStyle().Background(bg).Width(2).Render("  ")
 		content = lipgloss.JoinHorizontal(lipgloss.Top, leftCol, gap, preview)
 	} else {
@@ -847,11 +847,13 @@ func (m *settingsModel) viewThemes(w int) string {
 }
 
 // renderThemePreview draws a miniature card rendered in the candidate theme's
-// own colors so users can preview before pressing Enter.
-func renderThemePreview(pt apptheme.Theme, width int) string {
+// own colors so users can preview before pressing Enter. outerWidth is the
+// exact total width including border.
+func renderThemePreview(pt apptheme.Theme, outerWidth int) string {
 	bg := pt.AppBg
 	ink := pt.InkColor()
-	innerW := max(width-4, 18)
+	boxW := max(outerWidth-2, 20) // lipgloss Width excludes the 2 border columns
+	innerW := max(boxW-2, 18)     // Padding(0, 1) takes 2 columns
 
 	bars := []string{"▁", "▃", "▅", "▆", "█", "▇", "▅", "▆", "█", "▇", "▆", "█"}
 	var dlWave, ulWave strings.Builder
@@ -878,8 +880,8 @@ func renderThemePreview(pt apptheme.Theme, width int) string {
 		),
 		fillLine(innerW, bg, ulWave.String()),
 		fillLine(innerW, bg,
-			lipgloss.NewStyle().Foreground(pt.Latency).Background(bg).Bold(true).Render("◷ 11 ms"),
-			lipgloss.NewStyle().Background(bg).Render("   "),
+			lipgloss.NewStyle().Foreground(pt.Latency).Background(bg).Bold(true).Render("ping 11 ms"),
+			lipgloss.NewStyle().Background(bg).Render("  "),
 			lipgloss.NewStyle().Foreground(pt.Highlight).Background(bg).Bold(true).Render("✓ ready"),
 		),
 	}
@@ -889,7 +891,7 @@ func renderThemePreview(pt apptheme.Theme, width int) string {
 		BorderForeground(pt.AccentDL).
 		Background(bg).
 		Padding(0, 1).
-		Width(width).
+		Width(boxW).
 		Render(strings.Join(rows, "\n"))
 }
 
@@ -912,7 +914,7 @@ func (m *settingsModel) viewReset(w int) string {
 
 	avgLine := "No saved runs yet"
 	if m.avg.Count > 0 {
-		avgLine = fmt.Sprintf("↓ %.1f Mbps  ·  ↑ %.1f Mbps  ·  ◷ %.0f ms", m.avg.DownloadMbps, m.avg.UploadMbps, m.avg.PingMs)
+		avgLine = fmt.Sprintf("↓ %.1f Mbps  ·  ↑ %.1f Mbps  ·  ping %.0f ms", m.avg.DownloadMbps, m.avg.UploadMbps, m.avg.PingMs)
 	}
 
 	var btn string

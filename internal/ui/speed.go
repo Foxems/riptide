@@ -458,7 +458,7 @@ func (m *speedModel) summaryStrip(innerW int) string {
 	if pgVal > 0 {
 		pgStr = fmt.Sprintf("%.0f ms", pgVal)
 	}
-	pg := lipgloss.NewStyle().Foreground(m.theme.Latency).Background(bg).Bold(true).Render("◷ " + pgStr)
+	pg := lipgloss.NewStyle().Foreground(m.theme.Latency).Background(bg).Bold(true).Render("ping " + pgStr)
 
 	row := dl + sp + sep + sp + ul + sp + sep + sp + pg
 	return lipgloss.NewStyle().

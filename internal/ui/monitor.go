@@ -400,13 +400,13 @@ func (m *monitorModel) statsStrip(innerW int) string {
 
 	rx := lipgloss.NewStyle().Foreground(m.theme.Download).Background(bg).Bold(true).Render("↓ " + formatBytes(m.totalRx))
 	tx := lipgloss.NewStyle().Foreground(m.theme.Upload).Background(bg).Bold(true).Render("↑ " + formatBytes(m.totalTx))
-	up := lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render("⏱ " + formatUptime(time.Since(m.startTime)))
+	up := lipgloss.NewStyle().Foreground(m.theme.Muted).Background(bg).Render("up " + formatUptime(time.Since(m.startTime)))
 
 	pgStr := "—"
 	if m.pingDone {
 		pgStr = fmt.Sprintf("%.0f ms", m.pingDisp)
 	}
-	pg := lipgloss.NewStyle().Foreground(m.theme.Latency).Background(bg).Bold(true).Render("◷ " + pgStr)
+	pg := lipgloss.NewStyle().Foreground(m.theme.Latency).Background(bg).Bold(true).Render("ping " + pgStr)
 
 	row := rx + sp + tx + sp + sep + sp + up + sp + sep + sp + pg
 	return lipgloss.NewStyle().

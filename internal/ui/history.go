@@ -40,11 +40,10 @@ func historyBlock(t apptheme.Theme, runs []db.TestRun, width int, unit unitMode)
 	body = append(body, fillLine(innerW, bg, title, sp, unitPill, sp, fg(t.Muted, false).Render("latest 10")))
 	body = append(body, fillLine(innerW, bg, fg(t.Border, false).Render(strings.Repeat("─", innerW))))
 
-	whenW := 10
+	whenW := 13
 	rateW := 7
 	pingW := 5
-	if innerW >= 48 {
-		whenW = 11
+	if innerW >= 50 {
 		rateW = 8
 		pingW = 6
 	}
@@ -125,7 +124,7 @@ func averageBlock(t apptheme.Theme, avg db.Averages, unit unitMode, width int) s
 			sep,
 			fg(t.Upload, true).Render("↑ "+ul),
 			sep,
-			fg(t.Latency, true).Render("◷ "+pg),
+			fg(t.Latency, true).Render("ping "+pg),
 		))
 		body = append(body, fillLine(innerW, bg, fg(t.Muted, false).Render(
 			fmt.Sprintf("across %d run%s (%s)", avg.Count, plural(avg.Count), unit.label()),
@@ -464,7 +463,7 @@ func (s *savePromptModel) View() string {
 			fg(s.theme.Muted, false).Render("   "),
 			fg(s.theme.Upload, true).Render("↑ "+unitAuto.formatCompact(s.ul)+" Mbps"),
 			fg(s.theme.Muted, false).Render("   "),
-			fg(s.theme.Latency, true).Render(fmt.Sprintf("◷ %.0f ms", s.ping)),
+			fg(s.theme.Latency, true).Render(fmt.Sprintf("ping %.0f ms", s.ping)),
 		),
 		fillLine(innerW, bg, ""),
 		inputLine,
