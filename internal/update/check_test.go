@@ -1,6 +1,12 @@
 package update
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 func TestIsNewer(t *testing.T) {
 	cases := []struct {
@@ -26,5 +32,31 @@ func TestIsNewer(t *testing.T) {
 func TestNormalize(t *testing.T) {
 	if got := normalize("v1.3.1-3-gabcdef-dirty"); got != "1.3.1" {
 		t.Fatalf("normalize = %q", got)
+	}
+}
+
+func TestCheckEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(ghRelease{
+			TagName: "v2.0.0",
+			HTMLURL: "https://github.com/Foxemsx/riptide/releases/tag/v2.0.0",
+		})
+	}))
+	defer srv.Close()
+
+	res := checkEndpoint(context.Background(), srv.URL, "v1.4.0")
+	if res.Err != nil {
+		t.Fatalf("unexpected err: %v", res.Err)
+	}
+	if !res.UpdateAvailable || res.Latest != "v2.0.0" {
+		t.Fatalf("expected update available, got %+v", res)
+	}
+	if res.OpenURL != "https://github.com/Foxemsx/riptide/releases/tag/v2.0.0" {
+		t.Fatalf("unexpected OpenURL: %q", res.OpenURL)
+	}
+
+	upToDate := checkEndpoint(context.Background(), srv.URL, "v2.0.0")
+	if upToDate.UpdateAvailable || upToDate.OpenURL != RepoURL {
+		t.Fatalf("expected up-to-date repo link, got %+v", upToDate)
 	}
 }

@@ -1,15 +1,14 @@
 package db
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestStoreRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "riptide.db")
-	s, err := OpenPath(path)
+	s, err := OpenPath(filepath.Join(t.TempDir(), "riptide.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,37 +18,87 @@ func TestStoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := s.GetSetting("theme", "default"); got != "ocean" {
-		t.Fatalf("theme=%q", got)
+		t.Fatalf("theme = %q, want ocean", got)
+	}
+	if got := s.GetSetting("missing", "fallback"); got != "fallback" {
+		t.Fatalf("missing = %q, want fallback", got)
 	}
 
-	id, err := s.SaveTestRun(TestRun{
+	now := time.Now()
+	id1, err := s.SaveTestRun(TestRun{
+		Name:         "Morning",
+		Kind:         "speed",
+		DownloadMbps: 100,
+		UploadMbps:   20,
+		PingMs:       10,
+		CreatedAt:    now.Add(-time.Hour),
+	})
+	if err != nil || id1 == 0 {
+		t.Fatalf("save 1: id=%d err=%v", id1, err)
+	}
+
+	id2, err := s.SaveTestRun(TestRun{
 		Name:         "Evening",
 		Kind:         "speed",
-		DownloadMbps: 200,
-		UploadMbps:   40,
-		PingMs:       12,
-		CreatedAt:    time.Now(),
+		DownloadMbps: 300,
+		UploadMbps:   60,
+		PingMs:       20,
+		CreatedAt:    now,
 	})
-	if err != nil || id == 0 {
-		t.Fatalf("save: id=%d err=%v", id, err)
+	if err != nil || id2 == 0 {
+		t.Fatalf("save 2: id=%d err=%v", id2, err)
+	}
+
+	if err := s.RenameRun(id2, "Late Evening"); err != nil {
+		t.Fatal(err)
 	}
 
 	runs, err := s.LatestRuns(10)
-	if err != nil || len(runs) != 1 {
+	if err != nil || len(runs) != 2 {
 		t.Fatalf("latest: n=%d err=%v", len(runs), err)
 	}
-	if runs[0].Name != "Evening" {
-		t.Fatalf("name=%q", runs[0].Name)
+	if runs[0].Name != "Late Evening" || runs[1].Name != "Morning" {
+		t.Fatalf("unexpected ordering/names: %+v", runs)
+	}
+
+	avg, err := s.Averages("speed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if avg.Count != 2 || math.Abs(avg.DownloadMbps-200) > 1e-6 || math.Abs(avg.UploadMbps-40) > 1e-6 || math.Abs(avg.PingMs-15) > 1e-6 {
+		t.Fatalf("unexpected averages: %+v", avg)
+	}
+
+	if err := s.DeleteRun(id1); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.CountRuns(); n != 1 {
+		t.Fatalf("count after delete = %d, want 1", n)
 	}
 
 	if err := s.Reset(false); err != nil {
 		t.Fatal(err)
 	}
-	n, _ := s.CountRuns()
-	if n != 0 {
-		t.Fatalf("count after reset=%d", n)
+	if n, _ := s.CountRuns(); n != 0 {
+		t.Fatalf("count after reset = %d, want 0", n)
 	}
 	if got := s.GetSetting("theme", "default"); got != "ocean" {
-		t.Fatalf("theme wiped: %q", got)
+		t.Fatalf("theme was wiped on reset(false): %q", got)
+	}
+
+	if err := s.Reset(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.GetSetting("theme", "default"); got != "default" {
+		t.Fatalf("theme not wiped on reset(true): %q", got)
+	}
+}
+
+func TestFormatHelpers(t *testing.T) {
+	if got := FormatWhen(time.Time{}); got != "—" {
+		t.Fatalf("FormatWhen(zero) = %q", got)
+	}
+	if got := AutoName("speed", time.Date(2026, 5, 10, 14, 30, 0, 0, time.Local)); got != "Speed Test · May 10 14:30" {
+		t.Fatalf("AutoName = %q", got)
 	}
 }
